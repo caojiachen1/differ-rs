@@ -52,9 +52,18 @@ candle-cuda = ["candle", "candle-core/cuda", "candle-nn/cuda"]
 
 [dev-dependencies]
 tempfile = "3"
+# png_probe example: decoder A/B. 0.17 is image's transitive version; 0.18
+# and zune-png are candidate replacements measured in the probe.
+png = "0.17"
+png18 = { package = "png", version = "0.18" }
+zune-png = "0.5"
+# Progressive-JPEG truncated-scan decode experiment (mozjpeg's jpeglib API
+# exposes buffered-image mode that the turbojpeg wrapper hides).
+
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+cc = "1"
 
 [lib]
 name = "differ_tauri_lib"

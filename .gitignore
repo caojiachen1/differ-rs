@@ -33,3 +33,4 @@ test/
 /bench_real_base
 /bench_real_prog
 /bench_scan_50k
+/bench*

@@ -145,27 +145,41 @@ fn thumb_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, 
 /// cache read — used by the UI's "reload thumbnail" action; successful
 /// results are written back either way). Returns one entry per input path
 /// (None when the thumbnail could not be generated).
+///
+/// Two-phase: cache lookups and write-backs take the lock briefly around
+/// the parallel decode, so concurrent thumbnail batches (e.g. scrolling
+/// during a folder extraction) decode in parallel instead of serializing
+/// behind one mutex held across every JPEG decode.
 pub fn get_thumbnails_batch(paths: &[String], size: u32, force: bool) -> Vec<Option<String>> {
     use rayon::prelude::*;
 
-    let mut cache = thumb_cache().lock().unwrap_or_else(|e| e.into_inner());
-    let results: Vec<Option<String>> = paths
-        .par_iter()
+    // Phase 1: resolve cache hits
+    let cache = thumb_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let hits: Vec<Option<String>> = paths
+        .iter()
         .map(|p| {
-            if !force {
-                if let Some(hit) = cache.get(p) {
-                    return Some(hit.clone());
-                }
-            }
-            match thumbnail_base64(p, size) {
-                Some(b64) => Some(b64),
-                None => None, // failed lookups are not cached; retryable
+            if force {
+                None
+            } else {
+                cache.get(p).cloned()
             }
         })
         .collect();
+    drop(cache);
 
-    // Insert misses into the cache under a capacity bound
-    for (p, r) in paths.iter().zip(&results) {
+    // Phase 2: decode the misses in parallel, no lock held
+    let decoded: Vec<Option<String>> = hits
+        .par_iter()
+        .zip(paths.par_iter())
+        .map(|(hit, p)| match hit {
+            Some(b64) => Some(b64.clone()),
+            None => thumbnail_base64(p, size), // failed lookups are not cached; retryable
+        })
+        .collect();
+
+    // Phase 3: write results back under a capacity bound
+    let mut cache = thumb_cache().lock().unwrap_or_else(|e| e.into_inner());
+    for (p, r) in paths.iter().zip(&decoded) {
         if let Some(b64) = r {
             if !cache.contains_key(p) {
                 if cache.len() >= THUMB_CACHE_CAP {
@@ -184,7 +198,7 @@ pub fn get_thumbnails_batch(paths: &[String], size: u32, force: bool) -> Vec<Opt
             }
         }
     }
-    results
+    decoded
 }
 
 /// Thumbnail dimensions preserving aspect ratio (never 0).

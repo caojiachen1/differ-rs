@@ -23,10 +23,11 @@ fn main() {
 
     println!("=== app_bench: folder {} ===\n", folder);
 
-    // Load the GGML backend the same way the app does
+    // Load the GGML backend the same way the app does (pooled CLS features,
+    // matching feature_pooling_enabled() in similarity_service)
     let model_path = resolve_model_path("ggml", None).expect("model not found");
     let mut backend =
-        differ_tauri_lib::dinov3::backend::ggml::GgmlBackend::new();
+        differ_tauri_lib::dinov3::backend::ggml::GgmlBackend::new().with_feature_pool(true);
     backend
         .load_model(&model_path)
         .expect("failed to load model");
