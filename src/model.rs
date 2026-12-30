@@ -35,8 +35,10 @@ pub fn resolve_model_path(backend: &str, explicit: Option<&str>) -> Result<PathB
             roots.push(dir.join("models"));
         }
     }
-    // Development fallback: differ-rust/models relative to this crate
-    roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../models"));
+    // The GPUI package and models/ now share the workspace root.
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    roots.push(workspace.join("models"));
+    roots.push(workspace.join("../models"));
 
     for root in &roots {
         let candidate = root.join(MODEL);

@@ -24,7 +24,8 @@ impl InferenceBackend for RustCudaBackend {
         {
             "high" => (518, 8),
             "ultra" => (224, 64),
-            _ => (256, 48),
+            // Keep graph latency low for the first progress update and for short searches.
+            _ => (256, 24),
         };
         self.model = Some(Mutex::new(Dino::load(path, side, batch)?));
         self.side = side;

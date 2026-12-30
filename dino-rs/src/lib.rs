@@ -257,6 +257,7 @@ impl Dino {
     }
 }
 
+mod fast_png;
 mod images;
 mod nvjpeg;
 

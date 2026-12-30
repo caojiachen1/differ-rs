@@ -2,7 +2,7 @@
 //! Usage: folder_bench <folder> [limit] [rounds]
 use differ::{
     model::{create_backend, resolve_model_path},
-    services::{image_service, similarity_service},
+    services::{cache_service, image_service, similarity_service},
 };
 use std::time::Instant;
 fn main() -> Result<(), String> {
@@ -54,14 +54,25 @@ fn main() -> Result<(), String> {
         )
         .map_err(|_| "extraction failed")?;
         let secs = start.elapsed().as_secs_f64();
+        let total_secs = t.elapsed().as_secs_f64();
+        // The application can keep running after a cache-write error. Never
+        // report a successful benchmark in that case, or count cache hits.
+        let stored = cache_service::get_cache_stats(tmp.path().to_str().unwrap())
+            .map_err(|_| "cache verification failed")?
+            .cached_count;
+        if hits != 0 || stored != misses || items.len() != misses {
+            return Err(format!(
+                "incomplete benchmark (hits={hits}, stored={stored}, fresh={misses})"
+            ));
+        }
         println!(
-            "success={} skipped={} hits={} seconds={:.3} new_ips={:.1} total_ips={:.1}",
+            "success={} skipped={} hits={} seconds={:.3} new_ips={:.1} total_ips={:.1} stored={stored}",
             items.len(),
             n - items.len(),
             hits,
             secs,
             misses as f64 / secs,
-            misses as f64 / t.elapsed().as_secs_f64()
+            misses as f64 / total_secs
         );
     }
     Ok(())

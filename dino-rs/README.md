@@ -1,6 +1,6 @@
 # DINOv3 ViT-S/16 on CUDA
 
-The standalone crate uses Rust for weight parsing, LayerNorm and LayerScale folding, scheduling and CPU image preprocessing. Eligible JPEGs use the CUDA 13 nvJPEG hybrid API and two separable Lanczos3 kernels. Set DIFFER_NO_NVJPEG=1 for the CPU decoder path. Device code uses CUDA, inline PTX tensor operations and cuBLASLt through cudarc. No GGML, PyTorch or libjpeg-turbo dependency is needed to run this crate.
+The standalone crate uses Rust for weight parsing, LayerNorm and LayerScale folding, scheduling and CPU image preprocessing. Eligible JPEGs use CUDA 13 nvJPEG and two separable Lanczos3 kernels. Large baseline frames use the decoupled GPU hybrid decoder when available. The host application uses 24 images per 256 px batch. Historical B48 results below refer to a different batch size. Set DIFFER_NO_NVJPEG=1 for the CPU decoder path. Device code uses CUDA, inline PTX tensor operations and cuBLASLt through cudarc. No GGML, PyTorch or libjpeg-turbo dependency is needed to run this crate.
 
 Use an NVIDIA SM80+ device, CUDA Toolkit with nvcc on PATH, and the raw little-endian F32 ViT-S/16 file in `models/dinov3_vits16.bin`. Tested on RTX 5080, Ryzen 7 9800X3D, Windows and CUDA 13.2. In the desktop settings select **Rust (CUDA, CLS)** and load the model. The GPUI desktop starts with Rust CUDA by default.
 

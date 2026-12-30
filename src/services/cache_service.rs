@@ -245,12 +245,14 @@ pub fn store_features(conn: &Connection, path: &str, features: &[f32]) -> Result
 
     let feature_bytes: Vec<u8> = features.iter().flat_map(|f| f.to_le_bytes()).collect();
 
-    conn.execute(
+    // This statement runs once per image. Keep it prepared across batches.
+    conn.prepare_cached(
         "INSERT OR REPLACE INTO ImageFeatures
          (FilePath, FileName, FileSize, LastModified, DinoFeatures, DinoFeatureLength, CreatedAt, UpdatedAt)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+    ).and_then(|mut stmt| stmt.execute(
         params![path, file_name, file_size, last_modified, feature_bytes, features.len() as i64, now_epoch()],
-    )
+    ))
     .map_err(|e| format!("Failed to store features: {}", e))?;
 
     Ok(())

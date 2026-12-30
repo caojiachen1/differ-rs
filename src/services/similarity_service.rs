@@ -259,7 +259,7 @@ fn extraction_order(entries: &[ImageEntry], batch_size: Option<usize>) -> Vec<us
         // direction pairs heavy and light ranks instead of draining slow jobs
         // at the start of every directory or chunk.
         order.sort_unstable_by_key(|&i| std::cmp::Reverse(entries[i].file_size));
-        let lead = batch.saturating_add(16).min(order.len() / 8);
+        let lead = batch.saturating_add(16).max(64).min(order.len() / 8);
         order.rotate_right(lead);
         let jobs = &mut order[lead..];
         let groups = jobs.len().div_ceil(96).max(1);

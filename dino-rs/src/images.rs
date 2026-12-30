@@ -2,7 +2,6 @@
 //! RGB image as soon as it is ready. The GPU does not wait for slow peers.
 use super::*;
 use fast_image_resize::{images::Image, FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
-use rayon::prelude::*;
 use std::sync::mpsc::sync_channel;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,7 +16,9 @@ enum Pixels {
 }
 #[derive(Default)]
 struct Decoder {
+    file: Vec<u8>,
     pixels: Vec<u8>,
+    png_scratch: fast_png::Scratch,
     resizer: Resizer,
     gpu: Option<nvjpeg::Jpeg>,
     module: Option<Arc<CudaModule>>,
@@ -75,9 +76,12 @@ impl Decoder {
             self.pixels.resize(len, 0);
         }
         let pixels = &mut self.pixels[..len];
-        let output = reader.next_frame(pixels).ok()?;
-        let (w, h) = (output.width, output.height);
-        if output.color_type == png::ColorType::Rgb {
+        let (w, h) = (info.width, info.height);
+        let rgb = info.color_type == png::ColorType::Rgb;
+        if self.png_scratch.decode(data, info, pixels).is_none() {
+            reader.next_frame(pixels).ok()?;
+        }
+        if rgb {
             return resize_rgb(&mut self.resizer, w, h, pixels, side).ok();
         }
         let src = fast_image_resize::images::ImageRef::new(w, h, pixels, PixelType::U8x4).ok()?;
@@ -102,6 +106,23 @@ impl Decoder {
         if data.starts_with(b"\x89PNG\r\n\x1a\n") {
             if let Some(rgb) = self.png(data, side) {
                 return Ok(rgb);
+            }
+        }
+        if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
+            use image::ImageDecoder;
+            let webp = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(data))?;
+            if !webp.has_animation()
+                && webp.color_type() == image::ColorType::Rgb8
+                && webp.total_bytes() <= 32 << 20
+            {
+                let len = webp.total_bytes() as usize;
+                let (w, h) = webp.dimensions();
+                if self.pixels.len() < len {
+                    self.pixels.resize(len, 0);
+                }
+                let pixels = &mut self.pixels[..len];
+                webp.read_image(pixels)?;
+                return resize_rgb(&mut self.resizer, w, h, pixels, side);
             }
         }
         let other = image::load_from_memory(data)?.into_rgb8();
@@ -152,8 +173,15 @@ impl Dino {
         self.stream_images(
             paths.len(),
             |decoder, i, side| {
-                let bytes = std::fs::read(paths[i])?;
-                decoder.resize(&bytes, side)
+                use std::io::Read;
+                decoder.file.clear();
+                std::fs::File::open(paths[i])?.read_to_end(&mut decoder.file)?;
+                let bytes = std::mem::take(&mut decoder.file);
+                let result = decoder.resize(&bytes, side);
+                if bytes.capacity() <= 16 << 20 {
+                    decoder.file = bytes;
+                }
+                result
             },
             |i, result| {
                 emit(i, result);
@@ -176,6 +204,12 @@ impl Dino {
         let next = AtomicUsize::new(0);
         let mut pool = std::mem::take(&mut self.decoders);
         let workers = pool.len().min(count);
+        let outputs = pool
+            .iter()
+            .flatten()
+            .next()
+            .map(|j| j.outputs.clone())
+            .unwrap_or_default();
         let result = std::thread::scope(|scope| {
             // The caller owns inference and invokes the progress callback. Closing
             // the receiver before joining the producers also handles early errors.
@@ -183,11 +217,16 @@ impl Dino {
             let read = &read;
             let slots = &mut pool[..workers];
             let module = self.module.clone();
-            let producer = scope.spawn(move || {
-                slots.par_iter_mut().for_each(|slot| {
+            // A few producers can be waiting for a CUDA stream while the
+            // others decode. Don't monopolize Rayon's global pool during I/O.
+            let mut jobs = Vec::with_capacity(workers);
+            for slot in slots {
+                let tx = tx.clone();
+                let module = module.clone();
+                jobs.push(scope.spawn(move || {
                     let mut decoder = Decoder {
                         gpu: slot.take(),
-                        module: Some(module.clone()),
+                        module: Some(module),
                         ..Default::default()
                     };
                     loop {
@@ -200,27 +239,35 @@ impl Dino {
                         }
                     }
                     *slot = decoder.gpu;
-                });
-            });
-            let mut pending = Vec::with_capacity(batch);
-            let mut packed = Vec::new();
-            for (i, result) in rx {
-                match result {
-                    Ok(pixels) => pending.push((i, pixels)),
-                    Err(e) => emit(i, Err(e))?,
-                }
-                if pending.len() == batch {
-                    self.run_batch(&mut pending, &mut packed, &mut emit)?;
-                }
+                }));
             }
-            if !pending.is_empty() {
-                self.run_batch(&mut pending, &mut packed, &mut emit)?;
-            }
-            producer
-                .join()
-                .map_err(|_| anyhow::anyhow!("image worker panicked"))?;
+            drop(tx);
+            let consumed = (|| -> Result<()> {
+                let mut pending = Vec::with_capacity(batch);
+                let mut packed = Vec::new();
+                for (i, result) in rx {
+                    match result {
+                        Ok(pixels) => pending.push((i, pixels)),
+                        Err(e) => emit(i, Err(e))?,
+                    }
+                    if pending.len() == batch {
+                        self.run_batch(&mut pending, &mut packed, &mut emit, &outputs)?;
+                    }
+                }
+                if !pending.is_empty() {
+                    self.run_batch(&mut pending, &mut packed, &mut emit, &outputs)?;
+                }
 
-            Ok(())
+                Ok(())
+            })();
+            // The receiver has gone away even on an early callback failure.
+            // Join every producer before returning its decoder to the model.
+            let mut failed = false;
+            for job in jobs {
+                failed |= job.join().is_err();
+            }
+            ensure!(!failed, "image worker panicked");
+            consumed
         });
         self.decoders = pool;
         result
@@ -231,6 +278,7 @@ impl Dino {
         pending: &mut Vec<(usize, Pixels)>,
         packed: &mut Vec<u8>,
         emit: &mut dyn FnMut(usize, Result<Vec<f32>>) -> Result<()>,
+        outputs: &nvjpeg::OutputPool,
     ) -> Result<()> {
         let stride = self.side * self.side * 3;
         let upload = (|| -> Result<Vec<f32>> {
@@ -258,7 +306,10 @@ impl Dino {
             self.stream.synchronize()?;
         }
         let out = upload?;
-        for ((id, _), v) in pending.drain(..).zip(out.chunks_exact(H)) {
+        for ((id, pixels), v) in pending.drain(..).zip(out.chunks_exact(H)) {
+            if let Pixels::Device(d) = pixels {
+                outputs.give_back(d);
+            }
             emit(id, Ok(v.to_vec()))?;
         }
         Ok(())
@@ -270,6 +321,29 @@ mod tests {
     use super::*;
     use image::{ImageFormat, Rgb, RgbImage};
     use std::io::Cursor;
+
+    #[test]
+    fn reusable_webp_buffer_matches_image_decoder() -> Result<()> {
+        let mut decoder = Decoder::default();
+        for (w, h) in [(727, 459), (56, 71), (256, 256)] {
+            let pic = RgbImage::from_fn(w, h, |x, y| Rgb([x as u8, y as u8, (x ^ y) as u8]));
+            let mut cursor = Cursor::new(Vec::new());
+            pic.write_to(&mut cursor, ImageFormat::WebP)?;
+            let bytes = cursor.get_ref();
+            let Pixels::Host(got) = decoder.resize(bytes, 256)? else {
+                unreachable!()
+            };
+            let reference = image::load_from_memory(bytes)?.into_rgb8();
+            let Pixels::Host(expected) =
+                resize_rgb(&mut Resizer::new(), w, h, reference.as_raw(), 256)?
+            else {
+                unreachable!()
+            };
+            assert!(got == expected);
+            assert!(decoder.resize(&bytes[..16], 256).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn reusable_png_scratch_matches_rgb_conversion() -> Result<()> {
@@ -305,7 +379,7 @@ mod tests {
             .next()
             .context("nvJPEG")?;
         // Exercise >256 filter taps in both axes and route one decode
-        // through the shared pool (>36 MiB RGB). No external image files.
+        // through the shared pool (>8 MiB RGB). No external image files.
         for (w, h) in [(12288, 91), (93, 12288), (4097, 3072), (123, 91)] {
             let image = image::GrayImage::from_fn(w, h, |x, y| {
                 image::Luma([((x / 4 + y / 5) % 251) as u8])
