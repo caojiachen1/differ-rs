@@ -1,4 +1,4 @@
-//! Cross-backend comparison: ONNX (CUDA) vs GGML (CUDA) vs Candle (CUDA).
+//! Cross-backend comparison: Rust CUDA vs GGML (CUDA).
 //!
 //! Runs all images in test/ through every enabled backend and reports:
 //!   - per-image extraction time for each backend
@@ -6,23 +6,14 @@
 //!   - pairwise image similarities per backend and their spread across backends
 //!   - batch (batch_extract) throughput per backend
 //!
-//! Backends are selected by cargo features (onnx / ggml / candle), so this
-//! example compiles and runs with whatever subset is enabled.
-//!
-//! Run with:
-//!   cargo run --release -p differ-tauri --features "candle-cuda" --example compare_demo
+//! Run with cargo run --release -p differ-tauri --example compare_demo -- [folder]
 
 use std::path::PathBuf;
 use std::time::Instant;
 
 use differ_tauri_lib::dinov3::{cosine_similarity, l2_normalize, InferenceBackend};
 
-#[cfg(feature = "onnx")]
-use differ_tauri_lib::dinov3::backend::onnx::OnnxBackend;
-#[cfg(feature = "ggml")]
-use differ_tauri_lib::dinov3::backend::ggml::GgmlBackend;
-#[cfg(feature = "candle")]
-use differ_tauri_lib::dinov3::backend::candle::CandleBackend;
+use differ_tauri_lib::commands::inference::{create_backend, resolve_model_path};
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -38,7 +29,7 @@ fn main() {
     let root = workspace_root();
 
     // Collect test images (sorted by name)
-    let test_dir = root.join("test");
+    let test_dir = std::env::args_os().nth(1).map(PathBuf::from).unwrap_or_else(|| root.join("test"));
     let mut images: Vec<PathBuf> = std::fs::read_dir(&test_dir)
         .expect("cannot read test dir")
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -52,56 +43,15 @@ fn main() {
     images.sort();
     println!("Found {} test images", images.len());
 
-    // Assemble the enabled backends into a uniform list.
-    let mut names: Vec<String> = Vec::new();
+    let names = ["rust-cuda", "ggml"];
     let mut backends: Vec<Box<dyn InferenceBackend>> = Vec::new();
-
-    #[cfg(feature = "onnx")]
-    {
-        let mut b = OnnxBackend::new();
-        let m = std::env::var("ONNX_MODEL_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| root.join("models").join("model.onnx"));
+    for name in names {
+        let path = resolve_model_path(name, None).expect("model not found");
         let t = Instant::now();
-        b.load_model(&m).expect("failed to load ONNX model");
-        println!("ONNX   loaded in {:.2?} (EP: {})", t.elapsed(), b.execution_provider());
-        names.push("onnx".to_string());
-        backends.push(Box::new(b));
+        backends.push(create_backend(name, &path).expect("failed to load backend"));
+        println!("{name} loaded in {:.2?}", t.elapsed());
     }
-    #[cfg(feature = "ggml")]
-    {
-        let mut b = GgmlBackend::new();
-        let m = std::env::var("GGML_MODEL_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| root.join("models").join("dinov3_vits16.bin"));
-        let t = Instant::now();
-        b.load_model(&m).expect("failed to load GGML model");
-        println!("GGML   loaded in {:.2?}", t.elapsed());
-        names.push("ggml".to_string());
-        backends.push(Box::new(b));
-    }
-    #[cfg(feature = "candle")]
-    {
-        let mut b = CandleBackend::new();
-        let m = std::env::var("CANDLE_MODEL_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| root.join("models").join("dinov3_vits16.safetensors"));
-        let t = Instant::now();
-        match b.load_model(&m) {
-            Ok(()) => {
-                println!("Candle loaded in {:.2?}", t.elapsed());
-                names.push("candle".to_string());
-                backends.push(Box::new(b));
-            }
-            Err(e) => println!(
-                "Candle SKIPPED ({}: {e:#}); place a safetensors model to include it",
-                m.display()
-            ),
-        }
-    }
-
     let nb = backends.len();
-    assert!(nb > 0, "no backend enabled; build with a feature like candle-cuda/onnx/ggml-cuda");
     println!();
 
     // Per-image extraction across all backends (features stored L2-normalized).
@@ -128,6 +78,9 @@ fn main() {
             let t = Instant::now();
             let mut f = b.extract_features(&data).expect("inference failed");
             times.push(t.elapsed().as_secs_f64() * 1000.0);
+            // GGML single-image inference can return all tokens. Compare
+            // the same CLS descriptor that both backends cache in the app.
+            f.truncate(b.model_info().config.hidden_size);
             l2_normalize(&mut f);
             feats.push(f);
         }
@@ -224,6 +177,7 @@ fn main() {
         let mut max_dev = 0.0f32;
         for (i, e) in entries.iter().enumerate() {
             let mut bf = batch[i].clone();
+            assert_eq!(bf.len(), e.feats[bi].len(), "expected pooled batch output");
             l2_normalize(&mut bf);
             max_dev = max_dev.max(1.0 - cosine_similarity(&bf, &e.feats[bi]));
         }

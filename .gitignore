@@ -9,7 +9,7 @@
 /dist
 *.log
 
-# Models and generated inference artifacts (weights, ONNX, TensorRT engines)
+# Local model weights and generated inference artifacts
 /models
 
 # Benchmark results (bench_perf.bat output)

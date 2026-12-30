@@ -92,7 +92,7 @@ impl Engine {
             Job::Auto => {
                 return self
                     .load("ggml", None, false)
-                    .or_else(|_| self.load("onnx", None, false));
+                    .or_else(|_| self.load("rust-cuda", None, false));
             }
             Job::Load(kind, path) => return self.load(kind, path.as_deref(), true),
 

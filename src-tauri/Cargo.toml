@@ -23,7 +23,6 @@ rayon = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 # SIMD GEMM kernels (hand-written AVX/NEON) for the folder-compare pairwise
 # step; plain Rust float-sum loops don't auto-vectorize without fast-math.
-# Already in the tree via candle, so this adds no new build inputs.
 gemm = "0.18"
 # Scaled-DCT JPEG decoding for thumbnails (1/8-1/2 of source resolution).
 # Already in the tree via dinov3-ggml, so this adds no new build inputs.
@@ -36,22 +35,14 @@ base64 = "0.22"
 # ggml-src submodule pins the ViT CUDA fast-path commits on the
 # caojiachen1/ggml fork (branch dinov3-vit-cuda), not ggml-org/ggml.
 dinov3-ggml = { git = "https://github.com/caojiachen1/dinov3-ggml", optional = true }
-candle-core = { version = "0.11", optional = true }
-candle-nn = { version = "0.11", optional = true }
-ort = { version = "2.0.0-rc.12", optional = true, features = ["tensorrt", "cuda", "directml"] }
 
 [features]
 rust-cuda = ["dep:dino-rs"]
 webview = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-dialog", "dep:tauri-plugin-shell"]
-default = ["webview", "rust-cuda", "onnx", "ggml-cuda", "candle-cuda"]
+default = ["webview", "rust-cuda", "ggml-cuda"]
 ggml = ["dep:dinov3-ggml", "turbojpeg"]
 # GGML backend with CUDA GPU acceleration (requires CUDA toolkit at build time)
 ggml-cuda = ["ggml", "dinov3-ggml/cuda"]
-onnx = ["dep:ort", "turbojpeg"]
-candle = ["dep:candle-core", "dep:candle-nn", "turbojpeg"]
-# Candle backend with CUDA GPU acceleration (requires CUDA toolkit at build time)
-candle-cuda = ["candle", "candle-core/cuda", "candle-nn/cuda"]
-
 
 [dev-dependencies]
 tempfile = "3"
@@ -76,6 +67,10 @@ crate-type = ["rlib"]
 name = "differ-tauri"
 path = "src/main.rs"
 required-features = ["webview"]
+
+[[example]]
+name = "compare_demo"
+required-features = ["rust-cuda", "ggml"]
 
 [[example]]
 name = "rust_ab"

@@ -14,7 +14,7 @@ const MAX_FOLDER_SNAPSHOTS: usize = 4;
 pub struct AppState {
     /// The inference backend (DINOv3 model), wrapped in Arc for cloning into spawn_blocking.
     pub backend: Arc<Mutex<Option<Box<dyn InferenceBackend>>>>,
-    /// Which backend is currently loaded ("ggml", "onnx" or "none").
+    /// Which backend is currently loaded ("ggml", "rust-cuda" or "none").
     /// Arc so the startup auto-load thread can update it after `manage()`.
     pub backend_name: Arc<Mutex<String>>,
     /// In-memory feature snapshots per folder, keyed by folder path. Repeated

@@ -5,7 +5,7 @@
 //! - Model configuration presets for various ViT architectures
 //! - Image preprocessing pipeline (resize, normalize, NCHW format)
 //! - Post-processing utilities (L2 normalization, cosine similarity)
-//! - Backend abstraction for multiple inference engines (GGML, ONNX, Candle)
+//! - Backend abstraction for multiple inference engines (GGML and Rust CUDA)
 
 pub mod backend;
 pub mod config;
@@ -15,7 +15,7 @@ pub mod preprocessing;
 
 // Re-export key types for convenience
 pub use config::ModelConfig;
-pub use model::{ModelInfo, TransformerLayer, VitWeights};
+pub use model::ModelInfo;
 pub use postprocessing::{cosine_similarity, find_similar, l2_normalize};
 pub use preprocessing::preprocess_image;
 
@@ -24,7 +24,7 @@ pub const TEST_IMAGES_DIR: &str = "../test";
 
 /// Trait defining the interface for all inference backends.
 ///
-/// Each backend (GGML, ONNX, Candle) must implement this trait to provide
+/// Each backend (GGML and Rust CUDA) must implement this trait to provide
 /// model loading and feature extraction capabilities.
 pub trait InferenceBackend: Send + Sync {
     /// Load a model from the specified path.

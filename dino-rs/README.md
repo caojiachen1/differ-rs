@@ -1,6 +1,6 @@
 # DINOv3 ViT-S/16 on CUDA
 
-The standalone crate uses Rust for weight parsing, LayerNorm and LayerScale folding, scheduling and CPU image preprocessing. Eligible JPEGs use the CUDA 13 nvJPEG hybrid API and two separable Lanczos3 kernels. Set DIFFER_NO_NVJPEG=1 for the CPU decoder path. Device code uses CUDA, inline PTX tensor operations and cuBLASLt through cudarc. No GGML, Candle, ONNX Runtime, PyTorch or libjpeg-turbo dependency is needed to run this crate. The desktop compatibility build includes the other backends.
+The standalone crate uses Rust for weight parsing, LayerNorm and LayerScale folding, scheduling and CPU image preprocessing. Eligible JPEGs use the CUDA 13 nvJPEG hybrid API and two separable Lanczos3 kernels. Set DIFFER_NO_NVJPEG=1 for the CPU decoder path. Device code uses CUDA, inline PTX tensor operations and cuBLASLt through cudarc. No GGML, PyTorch or libjpeg-turbo dependency is needed to run this crate. The desktop compatibility build also includes GGML.
 
 Use an NVIDIA SM80+ device, CUDA Toolkit with nvcc on PATH, and the raw little-endian F32 ViT-S/16 file in `models/dinov3_vits16.bin`. Tested on RTX 5080, Ryzen 7 9800X3D, Windows and CUDA 13.2. In the desktop settings select **Rust (CUDA, CLS)** and load the model. In the CLI use `--backend rust-cuda`. The GPUI desktop starts with Rust CUDA by default.
 
@@ -13,7 +13,7 @@ Run from the workspace root with GGML_VIT_MAX_BATCH and DIFFER_FEATURE_MODE unse
 ```powershell
 cargo run --release -p dino-rs --example throughput -- 256 32 48 64
 cargo test --release -p dino-rs -- --include-ignored
-cargo run --release -p differ-tauri --no-default-features --features ggml-cuda,onnx,rust-cuda --example rust_ab -- 256 48
+cargo run --release -p differ-tauri --no-default-features --features ggml-cuda,rust-cuda --example rust_ab -- 256 48
 ```
 
 For folder timing use `cargo run --release -p differ --example folder_bench -- <folder> 4096 3` with a temporary feature database. The legacy `app_bench` clears the target folder's cache. Normal app/CLI extraction reuses the existing 384-dimensional cache across backends and tiers. Use separate test copies with empty caches when comparing implementations.

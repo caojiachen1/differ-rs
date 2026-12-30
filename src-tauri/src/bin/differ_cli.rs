@@ -35,10 +35,6 @@ enum BackendKind {
     RustCuda,
     /// GGML (CUDA when available)
     Ggml,
-    /// ONNX Runtime (DirectML/CUDA/TensorRT)
-    Onnx,
-    /// Candle (CUDA)
-    Candle,
 }
 
 impl BackendKind {
@@ -47,8 +43,6 @@ impl BackendKind {
             #[cfg(feature = "rust-cuda")]
             BackendKind::RustCuda => "rust-cuda",
             BackendKind::Ggml => "ggml",
-            BackendKind::Onnx => "onnx",
-            BackendKind::Candle => "candle",
         }
     }
 }
@@ -124,7 +118,7 @@ enum Command {
     about = "DINOv3 image similarity: scan folders, extract features, find near-duplicates",
     after_help = "Exit codes: 0 success, 1 runtime error, 2 usage error.\n\
                   Add --json for machine-readable stdout (progress goes to stderr).\n\
-                  Tier/model flags apply to ggml and rust-cuda; other backends ignore them."
+                  Both backends share the model path and resolution tier."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -182,14 +176,12 @@ fn build_backend(backend: BackendKind, model: &Option<PathBuf>, tier: Tier) -> R
     let kind = backend.as_str();
     // Tier selection for the ViT backends is read from the environment at
     // model creation; set it before constructing the backend.
-    if matches!(kind, "ggml" | "rust-cuda") {
-        let value = match tier {
-            Tier::Fast => "fast",
-            Tier::Ultra => "ultra",
-            Tier::High => "high",
-        };
-        std::env::set_var("GGML_VIT_TIER", value);
-    }
+    let value = match tier {
+        Tier::Fast => "fast",
+        Tier::Ultra => "ultra",
+        Tier::High => "high",
+    };
+    std::env::set_var("GGML_VIT_TIER", value);
 
     let resolved = match resolve_model_path(kind, model.as_ref().and_then(|p| p.to_str())) {
         Ok(p) => p,

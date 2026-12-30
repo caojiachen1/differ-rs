@@ -32,11 +32,11 @@ pub fn run() {
     let app_state = AppState::new();
 
     // Auto-load a model in the background on startup:
-    // prefer the GGML backend (CUDA), fall back to ONNX.
+    // prefer the GGML backend (CUDA), fall back to Rust CUDA.
     let backend_arc = Arc::clone(&app_state.backend);
     let name_for_thread = Arc::clone(&app_state.backend_name);
     std::thread::spawn(move || {
-        for kind in ["ggml", "onnx"] {
+        for kind in ["ggml", "rust-cuda"] {
             let path = match resolve_model_path(kind, None) {
                 Ok(p) => p,
                 Err(e) => {

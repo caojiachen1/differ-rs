@@ -5,8 +5,8 @@
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "link-arg=advapi32.lib"]
 
-# nvcc host-compiler flags required to build CUDA kernels (candle-kernels,
-# dinov3-ggml) under CUDA 13.x + MSVC:
+# nvcc host-compiler flags required to build dinov3-ggml CUDA kernels
+# under CUDA 13.x + MSVC:
 #   /Zc:preprocessor  - CUDA 13 CCCL headers reject MSVC's traditional preprocessor
 #   /MD               - match Rust's dynamic CRT so libmoe.a links without LNK2038
 [env]

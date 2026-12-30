@@ -1,7 +1,7 @@
-//! Unified backend performance benchmark (same metrics for ONNX and GGML).
+//! Unified backend performance benchmark (same metrics for Rust CUDA and GGML).
 //!
 //! Usage:
-//!   cargo run --release -p dinov3-core --features "ggml-cuda,onnx" --example bench_perf -- <onnx|ggml> [N_IMAGES]
+//!   cargo run --release -p differ-tauri --no-default-features --features "ggml-cuda,rust-cuda" --example bench_perf -- <rust-cuda|ggml> [N_IMAGES]
 //!
 //! Reports:
 //!   - model load time
@@ -12,9 +12,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use differ_tauri_lib::dinov3::backend::ggml::GgmlBackend;
-use differ_tauri_lib::dinov3::backend::onnx::OnnxBackend;
-use differ_tauri_lib::dinov3::InferenceBackend;
+use differ_tauri_lib::commands::inference::{create_backend, resolve_model_path};
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -23,8 +21,8 @@ fn workspace_root() -> PathBuf {
 fn main() {
     let backend_name = std::env::args().nth(1).unwrap_or_default().to_ascii_lowercase();
     let n_images: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(200);
-    if backend_name != "onnx" && backend_name != "ggml" {
-        eprintln!("usage: bench_perf <onnx|ggml> [N_IMAGES]");
+    if backend_name != "rust-cuda" && backend_name != "ggml" {
+        eprintln!("usage: bench_perf <rust-cuda|ggml> [N_IMAGES]");
         std::process::exit(2);
     }
     let root = workspace_root();
@@ -33,23 +31,9 @@ fn main() {
 
     // Load backend
     let t = Instant::now();
-    let backend: Box<dyn InferenceBackend> = if backend_name == "onnx" {
-        let mut b = OnnxBackend::new();
-        let model = std::env::var("ONNX_MODEL_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| root.join("models").join("model.onnx"));
-        b.load_model(&model).expect("failed to load ONNX model");
-        println!("[load] ONNX model loaded in {:.2?} (EP: {})", t.elapsed(), b.execution_provider());
-        Box::new(b)
-    } else {
-        let mut b = GgmlBackend::new();
-        let model = std::env::var("GGML_MODEL_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| root.join("models").join("dinov3_vits16.bin"));
-        b.load_model(&model).expect("failed to load GGML model");
-        println!("[load] GGML model loaded in {:.2?}", t.elapsed());
-        Box::new(b)
-    };
+    let model = resolve_model_path(&backend_name, None).expect("model not found");
+    let backend = create_backend(&backend_name, &model).expect("failed to load backend");
+    println!("[load] {} model loaded in {:.2?}", backend_name, t.elapsed());
 
     // Collect test images
     let test_dir = root.join("test");
@@ -68,7 +52,7 @@ fn main() {
     images.sort_by_key(|d| d.len());
     println!("[data] {} test images", images.len());
 
-    // Warmup (graph capture, cuDNN autotune, etc.)
+    // Warmup (graph capture and decoder initialization)
     for _ in 0..3 {
         backend.extract_features(&images[0]).expect("warmup failed");
     }

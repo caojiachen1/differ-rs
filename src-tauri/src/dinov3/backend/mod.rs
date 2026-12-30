@@ -2,14 +2,9 @@
 //!
 //! Each backend provides a different inference engine:
 //! - `ggml`: Hand-written ViT inference using GGML C library (supports quantization)
-//! - `onnx`: ONNX Runtime inference via the `ort` crate
-//! - `candle`: Native Rust ViT implementation using Hugging Face Candle
+//! - `rust-cuda`: Rust ViT-S/16 with custom CUDA kernels
 
 #[cfg(feature = "ggml")]
 pub mod ggml;
 #[cfg(feature = "rust-cuda")]
 pub mod rust_cuda;
-#[cfg(feature = "onnx")]
-pub mod onnx;
-#[cfg(feature = "candle")]
-pub mod candle;

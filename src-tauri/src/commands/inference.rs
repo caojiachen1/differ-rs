@@ -19,6 +19,9 @@ pub const PROGRESS_EVENT: &str = "extraction-progress";
 /// Order: explicit path > env var > models/ next to the executable >
 /// the workspace models/ directory (development).
 pub fn resolve_model_path(backend: &str, explicit: Option<&str>) -> Result<PathBuf, String> {
+    if !matches!(backend, "ggml" | "rust-cuda") {
+        return Err(format!("Unknown backend: {backend}"));
+    }
     if let Some(p) = explicit {
         let path = PathBuf::from(p);
         return if path.exists() {
@@ -28,14 +31,9 @@ pub fn resolve_model_path(backend: &str, explicit: Option<&str>) -> Result<PathB
         };
     }
 
-    let (env_var, file_names): (&str, &[&str]) = match backend {
-        "ggml" | "rust-cuda" => ("GGML_MODEL_PATH", &["dinov3_vits16.bin"]),
-        "candle" => ("CANDLE_MODEL_PATH", &["dinov3_vits16.safetensors"]),
-        // Prefer the unquantized F32 model, fall back to Q4
-        _ => ("ONNX_MODEL_PATH", &["model.onnx", "model_q4.onnx"]),
-    };
-
-    if let Ok(p) = std::env::var(env_var) {
+    const MODEL: &str = "dinov3_vits16.bin";
+    const ENV_VAR: &str = "GGML_MODEL_PATH";
+    if let Ok(p) = std::env::var(ENV_VAR) {
         let path = PathBuf::from(&p);
         if path.exists() {
             return Ok(path);
@@ -52,17 +50,14 @@ pub fn resolve_model_path(backend: &str, explicit: Option<&str>) -> Result<PathB
     roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../models"));
 
     for root in &roots {
-        for name in file_names {
-            let candidate = root.join(name);
-            if candidate.exists() {
-                return Ok(candidate);
-            }
+        let candidate = root.join(MODEL);
+        if candidate.is_file() {
+            return Ok(candidate);
         }
     }
 
     Err(format!(
-        "No {} model found. Searched {:?} for {:?}. Set {} or configure the path in Settings.",
-        backend, roots, file_names, env_var
+        "No {backend} model found. Searched {roots:?} for {MODEL}. Set {ENV_VAR} or configure the path in Settings."
     ))
 }
 
@@ -70,7 +65,7 @@ pub fn resolve_model_path(backend: &str, explicit: Option<&str>) -> Result<PathB
 ///
 /// Prefers the workspace models/ directory (development), falls back to
 /// models/ next to the executable (production).
-#[cfg(any(feature="ggml",feature="onnx",feature="candle"))]
+#[cfg(feature = "ggml")]
 fn default_models_dir() -> PathBuf {
     let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../models");
     if dev.exists() {
@@ -85,23 +80,18 @@ fn default_models_dir() -> PathBuf {
 }
 
 /// Download the model for a backend from ModelScope (blocking).
-#[cfg(any(feature="ggml",feature="onnx",feature="candle"))]
+#[cfg(feature = "ggml")]
 pub fn download_model_for_backend(backend: &str) -> Result<PathBuf, String> {
     let dir = default_models_dir();
     log::info!("Auto-downloading {} model into {:?} ...", backend, dir);
     let result = match backend {
-        #[cfg(feature = "ggml")]
         "ggml" | "rust-cuda" => crate::dinov3::backend::ggml::GgmlBackend::download_model(&dir),
-        #[cfg(feature = "onnx")]
-        "onnx" => crate::dinov3::backend::onnx::OnnxBackend::download_model(&dir),
-        #[cfg(feature = "candle")]
-        "candle" => crate::dinov3::backend::candle::CandleBackend::download_model(&dir),
         other => return Err(format!("Unknown backend: {}", other)),
     };
     result.map_err(|e| format!("Failed to download {} model: {:#}", backend, e))
 }
 
-#[cfg(not(any(feature="ggml",feature="onnx",feature="candle")))]
+#[cfg(not(feature = "ggml"))]
 pub fn download_model_for_backend(_: &str) -> Result<PathBuf, String> {
     Err("请在设置中选择本地 dinov3_vits16.bin 权重".into())
 }
@@ -142,16 +132,7 @@ pub fn create_backend(backend: &str, model_path: &Path) -> Result<Box<dyn Infere
             crate::dinov3::backend::ggml::GgmlBackend::new()
                 .with_feature_pool(crate::services::similarity_service::feature_pooling_enabled()),
         ),
-        #[cfg(feature = "onnx")]
-        "onnx" => Box::new(crate::dinov3::backend::onnx::OnnxBackend::new()),
-        #[cfg(feature = "candle")]
-        "candle" => Box::new(crate::dinov3::backend::candle::CandleBackend::new()),
-        other => {
-            return Err(format!(
-                "Unknown backend: {} (expected \"ggml\", \"onnx\" or \"candle\")",
-                other
-            ))
-        }
+        other => return Err(format!("Unknown or disabled backend: {other}")),
     };
     b.load_model(model_path)
         .map_err(|e| format!("Failed to load {} model: {:#}", backend, e))?;

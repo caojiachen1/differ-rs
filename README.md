@@ -4,7 +4,7 @@ The default workspace application is a native Rust GPUI desktop. It calls the sh
 
 ## Windows quick start
 
-Use Rust MSVC, Windows SDK, CUDA Toolkit and an SM80+ NVIDIA GPU. Place `dinov3_vits16.bin` in `models` next to the executable or in the workspace, set `GGML_MODEL_PATH`, or select a local file in Settings. The default build uses ViT-S/16 CLS. The optional compatibility build adds GGML, Candle, ONNX Runtime, scaled JPEG decoding and model downloads. Both builds use the same SQLite feature format. As with the CLI, switching inference engines or resolutions with the same feature dimension can reuse old vectors. Start with a fresh directory for isolated comparisons.
+Use Rust MSVC, Windows SDK, CUDA Toolkit and an SM80+ NVIDIA GPU. Place `dinov3_vits16.bin` in `models` next to the executable or in the workspace, set `GGML_MODEL_PATH`, or select a local file in Settings. The default build uses ViT-S/16 CLS. The optional compatibility build adds GGML, scaled JPEG decoding and model downloads. Both builds use the same SQLite feature format. As with the CLI, switching inference engines or resolutions with the same feature dimension can reuse old vectors. Start with a fresh directory for isolated comparisons.
 
 ```powershell
 $kits = (Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots').KitsRoot10
@@ -12,7 +12,7 @@ $env:GPUI_FXC_PATH = (Get-ChildItem "$kits\bin\*\x64\fxc.exe" | Select-Object -L
 cargo run --release --locked -p differ
 # Optional positional argument opens a folder
 target\release\differ.exe D:\photos
-# Optional four-engine build (also requires CMake, Ninja and the backend toolchains)
+# Optional two-engine build (also requires CMake, Ninja and the backend toolchains)
 cargo build --release --locked -p differ --features compat
 Copy-Item target\release\differ.exe target\release\differ-compat.exe
 cargo build --release --locked -p differ
@@ -102,7 +102,7 @@ differ_cli.exe cache stats D:\photos
 differ_cli.exe cache clear D:\photos
 ```
 
-Global options: `--backend ggml|rust-cuda|onnx|candle`, `--model <path>`,
+Global options: `--backend ggml|rust-cuda`, `--model <path>`,
 `--tier fast|ultra|high` (ggml and rust-cuda input resolution 256/224/518 px),
 `--json`, `--quiet`. CLI shares the app's per-folder SQLite cache and the
 `DIFFER_FEATURE_MODE=full` / `GGML_VIT_TIER` switches.

@@ -26,7 +26,7 @@ import {
 } from '@fluentui/react-icons';
 import { api } from '../services/tauriApi';
 
-export type BackendKind = 'ggml' | 'rust-cuda' | 'onnx' | 'candle';
+export type BackendKind = 'ggml' | 'rust-cuda';
 
 interface SettingsDialogProps {
   open: boolean;
@@ -94,21 +94,13 @@ export function SettingsDialog({
               >
                 <Radio value="ggml" label="GGML (CUDA)" />
                 <Radio value="rust-cuda" label="Rust (CUDA, CLS)" />
-                <Radio value="onnx" label="ONNX Runtime" />
-                <Radio value="candle" label="Candle (CUDA)" />
               </RadioGroup>
               <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end' }}>
                 <div style={{ flex: 1 }}>
                   <Label size="small" htmlFor="model-path">Model Path (optional, auto-detected)</Label>
                   <Input
                     id="model-path"
-                    placeholder={
-                      backend === 'ggml' || backend === 'rust-cuda'
-                        ? 'models/dinov3_vits16.bin'
-                        : backend === 'candle'
-                          ? 'models/dinov3_vits16.safetensors'
-                          : 'models/model.onnx'
-                    }
+                    placeholder="models/dinov3_vits16.bin"
                     value={modelPath}
                     onChange={(_, data) => setModelPath(data.value)}
                     size="small"
@@ -159,7 +151,7 @@ export function SettingsDialog({
                 Image Similarity Finder v0.1.0
               </Text>
               <Text size={200} block style={{ color: 'var(--text-secondary)' }}>
-                Powered by DINOv3 (GGML CUDA / ONNX Runtime)
+                Powered by DINOv3 (GGML CUDA / Rust CUDA)
               </Text>
               <Text size={200} block style={{ color: 'var(--text-tertiary)', marginTop: 4 }}>
                 Tauri 2.x + React + Fluent UI

@@ -1,6 +1,4 @@
-//! Image preprocessing pipeline for DINOv3 inference — shared by ALL backends
-//! (GGML, ONNX, Candle) so every backend sees the same pixel input and
-//! cross-backend feature comparisons stay meaningful.
+//! CPU preprocessing for GGML and reference comparisons.
 //!
 //! Pipeline: decode -> resize (Lanczos3, SIMD via `fast_image_resize`)
 //! -> HWC -> NCHW -> [0,1] -> ImageNet standardization.
@@ -46,9 +44,7 @@ pub struct PreprocessSpec {
     pub mean: [f32; 3],
     /// ImageNet normalization standard deviation for RGB channels.
     pub std: [f32; 3],
-    /// Allow the libjpeg-turbo DCT-scaled fast path for JPEGs. The
-    /// accuracy-first tiers (518px onnx/candle) keep this off to match the
-    /// exact full-resolution decode; the fast ggml tiers enable it.
+    /// Allow DCT-scaled JPEG decoding for the fast GGML tiers.
     pub scaled_decode: bool,
 }
 
@@ -60,8 +56,6 @@ impl PreprocessSpec {
             height: config.input_height as u32,
             mean: config.image_mean,
             std: config.image_std,
-            // ONNX/Candle keep the exact full-resolution decode they always
-            // used; only the ggml fast tiers opt into the scaled decode.
             scaled_decode: false,
         }
     }

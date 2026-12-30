@@ -4,7 +4,7 @@ version = "0.2.0"
 edition = "2024"
 
 [features]
-compat = ["core_engine/ggml-cuda", "core_engine/onnx", "core_engine/candle-cuda"]
+compat = ["core_engine/ggml-cuda"]
 
 [dependencies]
 core_engine = { package = "differ-tauri", path = "../src-tauri", default-features = false, features = ["rust-cuda"] }

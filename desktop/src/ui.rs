@@ -765,14 +765,10 @@ impl Differ {
         let enabled = !self.blocked();
         let mut kinds = row();
         for (key, label) in [
+            #[cfg(feature = "compat")]
             ("ggml", "GGML · CUDA"),
             ("rust-cuda", "Rust · CUDA"),
-            ("onnx", "ONNX"),
-            ("candle", "Candle · CUDA"),
         ] {
-            if !cfg!(feature = "compat") && key != "rust-cuda" {
-                continue;
-            }
             kinds = kinds.child(button(
                 key,
                 "",
