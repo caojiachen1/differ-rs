@@ -8,7 +8,7 @@ mod ui;
 
 use cache_service::Precision;
 use differ::{
-    services::{cache_service, image_service},
+    services::{Cancellation, cache_service, image_service},
     state::{CacheStats, ProgressInfo},
 };
 use engine::{Job, Output, Request};
@@ -76,6 +76,7 @@ struct Differ {
     weights: Option<String>,
     requests: mpsc::Sender<Request>,
     scanning: bool,
+    cancellation: Option<Cancellation>,
     busy: Option<Busy>,
     delayed: bool,
     sequence: u64,
@@ -174,6 +175,7 @@ impl Differ {
             weights: None,
             requests,
             scanning: false,
+            cancellation: None,
             busy: None,
             delayed: false,
             sequence: 0,
@@ -203,6 +205,14 @@ impl Differ {
     fn blocked(&self) -> bool {
         self.busy.is_some() || self.scanning
     }
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = &self.cancellation {
+            cancel.cancel();
+            self.progress = None;
+            self.report("正在取消…");
+            cx.notify();
+        }
+    }
     fn report(&mut self, msg: impl Into<String>) {
         self.status = msg.into();
         self.error = false
@@ -218,22 +228,27 @@ impl Differ {
         self.menu = None;
     }
     fn scan(&mut self, folder: String, cx: &mut Context<Self>) {
+        self.scan_with_recursion(folder, self.recursive, cx)
+    }
+    fn scan_with_recursion(&mut self, folder: String, recursive: bool, cx: &mut Context<Self>) {
         if folder.is_empty() || self.scanning || !matches!(self.busy, None | Some(Busy::Loading)) {
             return;
         }
         self.scanning = true;
         self.report("正在扫描文件夹…");
         self.dismiss(cx);
-        let recursive = self.recursive;
+        let cancel = Cancellation::default();
+        self.cancellation = Some(cancel.clone());
         let task = cx.background_executor().spawn(async move {
             let started = Instant::now();
-            let entries = image_service::scan_folder(&folder, recursive)?;
+            let entries = image_service::scan_cancellable(&folder, recursive, &cancel, |_| {})?;
             let stats = cache_service::get_cache_stats(&folder).ok();
             let mut catalog = Catalog {
                 photos: Vec::with_capacity(entries.len()),
                 names: Vec::with_capacity(entries.len()),
             };
             for e in entries {
+                cancel.check()?;
                 catalog.names.push(e.file_name.to_lowercase());
                 catalog.photos.push(Photo {
                     path: e.path.into(),
@@ -248,8 +263,14 @@ impl Differ {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
                 s.scanning = false;
+                if s.cancellation.take().is_some_and(|c| c.requested()) {
+                    s.report("已取消扫描");
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok((folder, catalog, shown, stats, elapsed)) => {
+                        s.recursive = recursive;
                         s.reset_results();
                         s.target.clear();
                         s.cache_choice = stats.as_ref().map(|st| st.precision).unwrap_or_default();
@@ -290,6 +311,7 @@ impl Differ {
             &self.folder
         };
         Request {
+            cancel: Cancellation::default(),
             folder: folder.clone(),
             library: self.folder.clone(),
             recursive: self.recursive,
@@ -318,11 +340,15 @@ impl Differ {
             self.results.clear();
             self.searched = false;
         }
-        if self.requests.send(self.request(job)).is_err() {
+        let request = self.request(job);
+        let cancellation = matches!(busy, Busy::Extract | Busy::Search | Busy::Compare)
+            .then(|| request.cancel.clone());
+        if self.requests.send(request).is_err() {
             self.fail("推理线程已退出，请重启应用".into());
             return;
         }
         self.busy = Some(busy);
+        self.cancellation = cancellation;
         self.report(msg);
         self.delayed = false;
         self.sequence += 1;
@@ -344,6 +370,13 @@ impl Differ {
     fn event(&mut self, event: engine::Event, cx: &mut Context<Self>) {
         match event {
             engine::Event::Progress(info) => {
+                if self
+                    .cancellation
+                    .as_ref()
+                    .is_some_and(Cancellation::requested)
+                {
+                    return;
+                }
                 self.progress = Some(progress::LiveProgress::next(
                     self.progress.as_ref(),
                     info,
@@ -368,6 +401,19 @@ impl Differ {
                     self.stats = stats;
                 }
                 let ms = elapsed.as_secs_f64() * 1000.;
+                // Model loading can overlap a library scan. Only the owner
+                // of this request can retire its cancellation flag.
+                if matches!(busy, Some(Busy::Extract | Busy::Search | Busy::Compare))
+                    && self.cancellation.take().is_some_and(|c| c.requested())
+                {
+                    self.report(match busy {
+                        Some(Busy::Extract) => "已取消提取，重新提取时会复用已缓存的特征",
+                        Some(Busy::Compare) => "已取消文件夹比较",
+                        _ => "已取消搜索",
+                    });
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Err(e) => self.fail(e),
                     Ok(Output::Model(kind)) => {
@@ -524,6 +570,14 @@ impl Differ {
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         match k.key.as_str() {
+            "escape"
+                if self.cancellation.is_some()
+                    && !self.settings
+                    && self.preview.is_none()
+                    && self.menu.is_none() =>
+            {
+                self.cancel(cx);
+            }
             "escape" => {
                 self.dismiss(cx);
                 self.focus.focus(w);

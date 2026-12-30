@@ -80,7 +80,63 @@ fn main() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use differ::services::Cancellation;
     use differ::services::similarity_service::extract_features_for_folder_with_progress;
+
+    #[test]
+    #[ignore = "requires local ViT-S/16 weights and CUDA"]
+    fn cancel_restart_and_reuse_written_batches() -> Result<(), String> {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().to_str().unwrap();
+        let model = create_backend("rust-cuda", &resolve_model_path("rust-cuda", None)?)?;
+        let group = model.stream_batch_size().unwrap();
+        let n = 3 * group + 192;
+        let first = tmp.path().join("0.jpg");
+        image::RgbImage::from_pixel(128, 96, image::Rgb([20, 80, 160]))
+            .save(&first)
+            .unwrap();
+        for i in 1..n {
+            std::fs::copy(&first, tmp.path().join(format!("{i}.jpg"))).unwrap();
+        }
+        let stop = Cancellation::default();
+        let entries = image_service::scan_folder(folder, false)?;
+        let partial =
+            similarity_service::extract_cancellable(model.as_ref(), folder, entries, &stop, |p| {
+                if p.cache_misses > 0 {
+                    stop.cancel();
+                }
+            });
+        assert_eq!(partial.unwrap_err(), "已取消");
+        assert_eq!(cache_service::get_cache_stats(folder)?.cached_count, group);
+        let (rows, hits, fresh) =
+            extract_features_for_folder_with_progress(model.as_ref(), folder, false, |_| {})?;
+        assert_eq!((rows.len(), hits, fresh), (n, group, n - group));
+        assert_eq!(cache_service::get_cache_stats(folder)?.cached_count, n);
+        let search = Cancellation::default();
+        let result = similarity_service::search_cancellable(
+            model.as_ref(),
+            first.to_str().unwrap(),
+            folder,
+            false,
+            0.5,
+            &search,
+            |_| search.cancel(),
+        );
+        assert_eq!(result.err().as_deref(), Some("已取消"));
+        let compare = Cancellation::default();
+        let result = similarity_service::compare_cancellable(
+            model.as_ref(),
+            folder,
+            folder,
+            false,
+            0.5,
+            &compare,
+            |_| compare.cancel(),
+        );
+        assert_eq!(result.err().as_deref(), Some("已取消"));
+        assert_eq!(cache_service::get_cache_stats(folder)?.cached_count, n);
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires local ViT-S/16 weights and CUDA"]

@@ -4,7 +4,7 @@ use super::*;
 use fast_image_resize::{images::Image, FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use std::sync::mpsc::sync_channel;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use zune_jpeg::{
     zune_core::{bytestream::ZCursor, colorspace::ColorSpace},
     JpegDecoder,
@@ -192,6 +192,7 @@ impl Dino {
         let mut rows = vec![Vec::new(); images.len()];
         self.stream_images(
             images.len(),
+            &AtomicBool::new(false),
             |decoder, i, side| decoder.resize(images[i], side),
             |index, result| {
                 rows[index] =
@@ -207,10 +208,22 @@ impl Dino {
     pub fn infer_files(
         &mut self,
         paths: &[&str],
+        emit: impl FnMut(usize, Result<Vec<f32>>),
+    ) -> Result<()> {
+        self.infer_files_cancellable(paths, &AtomicBool::new(false), emit)
+    }
+
+    /// Finish callbacks for the running batch, then join all the workers
+    /// before returning the decoder pool to the caller.
+    pub fn infer_files_cancellable(
+        &mut self,
+        paths: &[&str],
+        cancel: &AtomicBool,
         mut emit: impl FnMut(usize, Result<Vec<f32>>),
     ) -> Result<()> {
         self.stream_images(
             paths.len(),
+            cancel,
             |decoder, i, side| {
                 use std::io::Read;
                 let timer = profile::now();
@@ -234,6 +247,7 @@ impl Dino {
     fn stream_images(
         &mut self,
         count: usize,
+        cancel: &AtomicBool,
         read: impl Fn(&mut Decoder, usize, u32) -> Result<Pixels> + Sync,
         mut emit: impl FnMut(usize, Result<Vec<f32>>) -> Result<()>,
     ) -> Result<()> {
@@ -274,7 +288,7 @@ impl Dino {
                         module: Some(module),
                         ..Default::default()
                     };
-                    loop {
+                    while !cancel.load(Ordering::Relaxed) {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         if i >= count {
                             break;
@@ -306,6 +320,9 @@ impl Dino {
                     Ok(())
                 };
                 for (i, result) in rx {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
                     match result {
                         Ok(pixels) => pending.push((i, pixels)),
                         Err(e) => emit(i, Err(e))?,
@@ -314,7 +331,7 @@ impl Dino {
                         submit(&mut pending, &mut emit)?;
                     }
                 }
-                if !pending.is_empty() {
+                if !pending.is_empty() && !cancel.load(Ordering::Relaxed) {
                     submit(&mut pending, &mut emit)?;
                 }
 
@@ -339,6 +356,7 @@ impl Dino {
                 );
             }
             ensure!(!failed, "image worker panicked");
+            ensure!(!cancel.load(Ordering::Relaxed), "inference cancelled");
             consumed
         });
         self.decoders = pool;

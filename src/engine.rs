@@ -3,7 +3,7 @@ use super::Photo;
 use differ::{
     dinov3::InferenceBackend,
     model::{create_backend, download_model_for_backend, resolve_model_path},
-    services::{cache_service as cache, similarity_service as sim},
+    services::{Cancellation, cache_service as cache, similarity_service as sim},
     state::{CacheStats, FolderSnapshot, ProgressInfo, SimilarityResult, store_snapshot},
 };
 use std::{
@@ -25,6 +25,7 @@ pub enum Job {
 }
 
 pub struct Request {
+    pub cancel: Cancellation,
     pub folder: String,
     pub library: String,
     pub recursive: bool,
@@ -87,6 +88,8 @@ impl Engine {
 
     fn run(&mut self, req: &Request, progress: impl FnMut(ProgressInfo)) -> Result<Output, String> {
         let folder = &req.folder;
+        let cancel = &req.cancel;
+        cancel.check()?;
         match &req.job {
             Job::Auto => return self.load("rust-cuda", None, false),
             Job::Load(kind, path) => return self.load(kind, path.as_deref(), true),
@@ -138,17 +141,21 @@ impl Engine {
         let key = format!("{}|{}", req.recursive, folder);
         match &req.job {
             Job::Extract => {
-                let entries = crate::image_service::scan_folder(folder, req.recursive)?;
+                let entries =
+                    crate::image_service::scan_cancellable(folder, req.recursive, cancel, |_| {})?;
                 let total = entries.len();
                 let (items, hits, fresh) =
-                    sim::extract_entries_with_progress(backend, folder, entries, progress)?;
+                    sim::extract_cancellable(backend, folder, entries, cancel, progress)?;
+                cancel.check()?;
                 let skipped = total.saturating_sub(items.len());
                 if req.recursive && skipped == 0 && total > 0 {
                     let seen = items.iter().map(|(entry, _)| entry.path.as_str()).collect();
-                    if let Err(e) = cache::prune_missing(folder, Some(&seen)) {
+                    if let Err(e) = cache::prune_cancellable(folder, Some(&seen), cancel) {
+                        cancel.check()?;
                         log::warn!("Cache cleanup skipped: {e}");
                     }
                 }
+                cancel.check()?;
                 let snapshot = sim::build_folder_snapshot(folder, dim, items);
                 store_snapshot(&mut self.snapshots, key, snapshot);
                 Ok(Output::Indexed {
@@ -180,25 +187,28 @@ impl Engine {
                     }
                 }
                 self.snapshots.remove(&key);
-                let (results, snapshot) = sim::search_similar_in_folder_with_snapshot_scoped(
+                let (results, snapshot) = sim::search_cancellable(
                     backend,
                     source,
                     folder,
                     req.recursive,
                     req.threshold,
+                    cancel,
                     progress,
                 )?;
+                cancel.check()?;
                 if let Some(snapshot) = snapshot {
                     store_snapshot(&mut self.snapshots, key, snapshot);
                 }
                 Ok(Output::results(results, false))
             }
-            Job::Compare(target) => sim::compare_folders_scoped(
+            Job::Compare(target) => sim::compare_cancellable(
                 backend,
                 folder,
                 target,
                 req.recursive,
                 req.threshold,
+                cancel,
                 progress,
             )
             .map(|r| Output::results(r, false)),

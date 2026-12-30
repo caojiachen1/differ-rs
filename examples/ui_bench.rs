@@ -40,11 +40,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             fs::copy(a.join(format!("image_{:04}.jpg", i % 128)), path)?;
         }
     }
-    let run = Command::new(exe).arg(a).arg("--bench-ui").arg(b).output()?;
+    let cancel = env::args().nth(1).as_deref() == Some("--cancel");
+    let mut command = Command::new(exe);
+    command.arg(a).arg("--bench-ui").arg(b);
+    if cancel {
+        command.arg("--cancel");
+    }
+    let run = command.output()?;
     let report = String::from_utf8(run.stdout)?;
     print!("{report}");
     if !run.status.success()
         || report.contains("FAILED")
+        || (cancel && !report.contains("cancelled_cached="))
         || ![
             "compare_exact=true",
             "cross_search_exact=true",

@@ -43,8 +43,18 @@ pub fn scan_folder(folder_path: &str, recursive: bool) -> Result<Vec<ImageEntry>
 pub fn scan_folder_with_progress(
     folder_path: &str,
     recursive: bool,
+    on_progress: impl FnMut(ScanProgress),
+) -> Result<Vec<ImageEntry>, String> {
+    scan_cancellable(folder_path, recursive, &super::Cancellation::default(), on_progress)
+}
+
+pub fn scan_cancellable(
+    folder_path: &str,
+    recursive: bool,
+    cancel: &super::Cancellation,
     mut on_progress: impl FnMut(ScanProgress),
 ) -> Result<Vec<ImageEntry>, String> {
+    cancel.check()?;
     let start = std::time::Instant::now();
     let mut last_emit = std::time::Instant::now();
 
@@ -68,6 +78,7 @@ pub fn scan_folder_with_progress(
         // Skip hidden directories, but never filter out the scan root itself
         e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.')
     }) {
+        cancel.check()?;
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
@@ -124,8 +135,10 @@ pub fn scan_folder_with_progress(
         elapsed_secs: start.elapsed().as_secs_f64(),
     });
 
+    cancel.check()?;
     // Sort by file name
     entries.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+    cancel.check()?;
 
     Ok(entries)
 }
@@ -295,6 +308,17 @@ pub fn load_image_bytes(image_path: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_scan_does_not_publish_a_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_str().unwrap();
+        std::fs::write(dir.path().join("synthetic.png"), b"x").unwrap();
+        let cancel = crate::services::Cancellation::default();
+        let result = scan_cancellable(folder, true, &cancel, |_| cancel.cancel());
+        assert_eq!(result.unwrap_err(), "已取消");
+        assert_eq!(scan_folder(folder, true).unwrap().len(), 1);
+    }
 
     #[test]
     fn test_is_image_file() {

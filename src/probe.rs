@@ -11,6 +11,7 @@ pub struct Probe {
     pub hot: Vec<f64>,
     pub progress_samples: usize,
     progress_counts: Vec<(Instant, usize)>,
+    test_cancel: bool,
 }
 impl Probe {
     pub fn new(started: Instant) -> Option<Self> {
@@ -30,6 +31,7 @@ impl Probe {
             hot: vec![],
             progress_samples: 0,
             progress_counts: Vec::new(),
+            test_cancel: args.next().as_deref() == Some("--cancel"),
         })
     }
     pub fn progress_frame(&mut self, now: Instant, shown: usize) {
@@ -85,9 +87,29 @@ impl Differ {
                     p.frames.sort_by(f64::total_cmp);
                     p.record(format!("scroll_frames={n} thumbnails={} mean_ms={:.3} p50_ms={:.3} p95_ms={:.3} max_ms={:.3} scrollable={}",self.photos.decoded-p.decoded,p.frames.iter().sum::<f64>()/n as f64,p.frames[n/2],p.frames[n*95/100],p.frames[n-1],self.grid.is_scrollable()));
                     self.grid.scroll_to_item_strict(0, ScrollStrategy::Top);
-                    p.stage = 3;
+                    p.stage = if p.test_cancel { 9 } else { 3 };
                     self.submit(Job::Extract, cx);
                 }
+            }
+            9 if self.progress.as_ref().is_some_and(|live| live.shown >= 240) => {
+                p.stage = 10;
+                w.on_next_frame(|window, app| {
+                    window.dispatch_keystroke(Keystroke::parse("escape").unwrap(), app);
+                });
+            }
+            10 if !self.blocked() => {
+                let saved = self.stats.as_ref().map_or(0, |stats| stats.cached_count);
+                if !self.status.starts_with("已取消")
+                    || !(240..self.catalog.photos.len()).contains(&saved)
+                {
+                    p.record("FAILED cancellation".into());
+                    cx.quit();
+                    return;
+                }
+                p.record(format!("cancelled_cached={saved}"));
+                p.stage = 3;
+                p.progress_samples = 0;
+                self.submit(Job::Extract, cx);
             }
             3 if !self.blocked() => {
                 if p.hot.is_empty() {

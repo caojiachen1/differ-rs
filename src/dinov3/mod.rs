@@ -47,6 +47,13 @@ pub trait InferenceBackend: Send + Sync {
         _emit: &mut dyn FnMut(usize, anyhow::Result<Vec<f32>>),
     ) -> Option<anyhow::Result<()>> { None }
 
+    fn stream_files_cancellable(
+        &self, paths: &[&str], _cancel: &std::sync::atomic::AtomicBool,
+        emit: &mut dyn FnMut(usize, anyhow::Result<Vec<f32>>),
+    ) -> Option<anyhow::Result<()>> {
+        self.stream_files(paths, emit)
+    }
+
     /// Return information about the currently loaded model.
     fn model_info(&self) -> ModelInfo;
 }

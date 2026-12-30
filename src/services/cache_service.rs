@@ -284,6 +284,15 @@ pub fn load_all_features(
     conn: &Connection,
     expected_len: usize,
 ) -> Result<HashMap<String, CachedFeature>, String> {
+    load_all_cancellable(conn, expected_len, &super::Cancellation::default())
+}
+
+pub(super) fn load_all_cancellable(
+    conn: &Connection,
+    expected_len: usize,
+    cancel: &super::Cancellation,
+) -> Result<HashMap<String, CachedFeature>, String> {
+    cancel.check()?;
     let layout = Layout::read(conn)?;
     let sql = if layout.prefix.is_none() {
         "SELECT FilePath,FileSize,LastModified,32,DinoFeatures FROM ImageFeatures WHERE DinoFeatureLength=?1"
@@ -294,6 +303,7 @@ pub fn load_all_features(
     let mut rows = stmt.query([expected_len]).map_err(sql_error)?;
     let mut map = HashMap::new();
     while let Some(row) = rows.next().map_err(sql_error)? {
+        cancel.check()?;
         let bytes = row
             .get_ref(4)
             .map_err(sql_error)?
@@ -586,6 +596,15 @@ pub fn prune_missing(
     folder: &str,
     scanned: Option<&std::collections::HashSet<&str>>,
 ) -> Result<usize, String> {
+    prune_cancellable(folder, scanned, &super::Cancellation::default())
+}
+
+pub fn prune_cancellable(
+    folder: &str,
+    scanned: Option<&std::collections::HashSet<&str>>,
+    cancel: &super::Cancellation,
+) -> Result<usize, String> {
+    cancel.check()?;
     if !Path::new(&get_cache_path(folder))
         .try_exists()
         .map_err(|e| e.to_string())?
@@ -615,6 +634,7 @@ pub fn prune_missing(
             .map_err(sql_error)?;
         let root = Path::new(folder);
         for key in keys {
+            cancel.check()?;
             let key = key.map_err(sql_error)?;
             let path = layout.path(key.clone());
             if scanned.is_some_and(|paths| paths.contains(path.as_str())) {
@@ -646,12 +666,14 @@ pub fn prune_missing(
             })
             .map_err(sql_error)?;
         for key in &stale {
+            cancel.check()?;
             stmt.execute([key]).map_err(sql_error)?;
         }
     }
     if scanned.is_none() && !legacy {
         pack_index(&tx)?;
     }
+    cancel.check()?;
     tx.commit().map_err(sql_error)?;
     let free: u64 = conn
         .query_row("PRAGMA freelist_count", [], |r| r.get(0))
@@ -660,6 +682,7 @@ pub fn prune_missing(
         .query_row("PRAGMA page_count", [], |r| r.get(0))
         .map_err(sql_error)?;
     if scanned.is_none() || (free >= 32 && free * 5 >= total) {
+        cancel.check()?;
         compact(&conn, legacy)?;
     }
     Ok(stale.len())

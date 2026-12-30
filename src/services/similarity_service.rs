@@ -15,6 +15,7 @@
 //! backend, letting the CLI skip model load entirely when everything is
 //! cached.
 
+use super::Cancellation;
 use rayon::prelude::*;
 use std::time::Instant;
 
@@ -148,7 +149,7 @@ pub fn load_folder_features_cache_only(
     on_progress: impl FnMut(ProgressInfo),
 ) -> Result<FolderFeatures, String> {
     let entries = image_service::scan_folder(folder_path, recursive)?;
-    resolve_cache_only(folder_path, entries, expected_len, on_progress)
+    resolve_cache_only(folder_path, entries, expected_len, &Cancellation::default(), on_progress)
 }
 
 /// Features for `path` from a preloaded cache map, if the file on disk still
@@ -175,11 +176,15 @@ fn cached_features_if_valid(
 fn split_entries_by_cache(
     entries: Vec<ImageEntry>,
     map: &std::collections::HashMap<String, cache_service::CachedFeature>,
+    cancel: &Cancellation,
 ) -> (Vec<(ImageEntry, Vec<f32>)>, Vec<ImageEntry>, usize) {
     if map.is_empty() { return (Vec::new(), entries, 0); }
     let resolved: Vec<Option<Vec<f32>>> = entries
         .par_iter()
-        .map(|entry| cached_features_if_valid(map, &entry.path))
+        .map(|entry| {
+            if cancel.requested() { return None; }
+            cached_features_if_valid(map, &entry.path)
+        })
         .collect();
 
     let mut items = Vec::with_capacity(entries.len());
@@ -205,8 +210,10 @@ fn resolve_cache_only(
     folder_path: &str,
     entries: Vec<ImageEntry>,
     expected_len: usize,
+    cancel: &Cancellation,
     mut on_progress: impl FnMut(ProgressInfo),
 ) -> Result<FolderFeatures, String> {
+    cancel.check()?;
     let total = entries.len();
     let progress = |processed: usize, hits: usize, message: String| ProgressInfo {
         total,
@@ -233,9 +240,10 @@ fn resolve_cache_only(
         Default::default()
     } else {
         let conn = cache_service::open_cache(folder_path)?;
-        cache_service::load_all_features(&conn, expected_len)?
+        cache_service::load_all_cancellable(&conn, expected_len, cancel)?
     };
-    let (mut items, misses, cache_hits) = split_entries_by_cache(entries, &map);
+    let (mut items, misses, cache_hits) = split_entries_by_cache(entries, &map, cancel);
+    cancel.check()?;
 
     on_progress(progress(
         cache_hits,
@@ -328,8 +336,10 @@ fn extract_misses_with_backend(
     cache_folder: &str,
     total: usize,
     cache_hits: usize,
+    cancel: &Cancellation,
     on_progress: &mut dyn FnMut(ProgressInfo),
 ) -> Result<Vec<(ImageEntry, Vec<f32>)>, String> {
+    cancel.check()?;
     let model_config = backend.model_info().config;
     let mut tracker = SpeedTracker::new();
     let mut processed = cache_hits;
@@ -366,7 +376,7 @@ fn extract_misses_with_backend(
     let mut writes = Vec::new();
     let group = batch_size.unwrap_or(1).max(1);
     let mut last_event = None::<Instant>;
-    let streaming = backend.stream_files(&paths, &mut |slot, result| {
+    let streaming = backend.stream_files_cancellable(&paths, &cancel.0, &mut |slot, result| {
         let index = order[slot];
         if rows.is_empty() {
             rows.resize_with(misses.len(), || None);
@@ -413,6 +423,7 @@ fn extract_misses_with_backend(
         }
         drop(cache_tx);
         cache_writer.join().map_err(|_| "Cache writer panicked".to_string())?;
+        cancel.check()?;
         result.map_err(|e| format!("Streaming extraction failed: {e:#}"))?;
         return Ok(misses
             .into_iter()
@@ -454,12 +465,14 @@ fn extract_misses_with_backend(
     let mut results: Vec<(ImageEntry, Vec<f32>)> = Vec::with_capacity(misses.len());
 
     for (ci, chunk) in misses.chunks(chunk_size).enumerate() {
+        if cancel.requested() { break; }
         let (owned_entries, datas) = match in_flight.pop_front() {
             Some(handle) => handle
                 .join()
                 .map_err(|_| "File-read prefetch thread panicked".to_string())?,
             None => read_chunk(chunk),
         };
+        if cancel.requested() { break; }
         if ci + PREFETCH_DEPTH < n_chunks {
             in_flight.push_back(spawn_read(ci + PREFETCH_DEPTH));
         }
@@ -494,6 +507,7 @@ fn extract_misses_with_backend(
                 // a single corrupt file doesn't abort the folder scan.
                 log::warn!("Batch extraction failed ({}), retrying individually", batch_err);
                 for (i, bytes) in byte_refs.iter().enumerate() {
+                    if cancel.requested() { break; }
                     match backend.extract_features(bytes) {
                         Ok(features) => extracted.push((i, features)),
                         Err(e) => {
@@ -547,14 +561,19 @@ fn extract_misses_with_backend(
         }
     }
 
+    for handle in in_flight { let _ = handle.join(); }
     // Wait for the cache writer to drain its backlog before returning
     drop(cache_tx);
     if let Err(e) = cache_writer.join() {
         log::warn!("Cache writer panicked: {:?}", e);
     }
 
+    cancel.check()?;
     Ok(results)
 }
+
+/// Resolved entries, cache hits and newly extracted rows.
+pub type Extraction = (Vec<(ImageEntry, Vec<f32>)>, usize, usize);
 
 /// Extract features for all images in a folder, reporting progress.
 ///
@@ -568,7 +587,7 @@ pub fn extract_features_for_folder_with_progress(
     folder_path: &str,
     recursive: bool,
     on_progress: impl FnMut(ProgressInfo),
-) -> Result<(Vec<(ImageEntry, Vec<f32>)>, usize, usize), String> {
+) -> Result<Extraction, String> {
     let entries = image_service::scan_folder(folder_path, recursive)?;
     extract_entries_with_progress(backend, folder_path, entries, on_progress)
 }
@@ -580,12 +599,22 @@ pub fn extract_entries_with_progress(
     backend: &dyn InferenceBackend,
     folder_path: &str,
     entries: Vec<ImageEntry>,
+    on_progress: impl FnMut(ProgressInfo),
+) -> Result<Extraction, String> {
+    extract_cancellable(backend, folder_path, entries, &Cancellation::default(), on_progress)
+}
+
+pub fn extract_cancellable(
+    backend: &dyn InferenceBackend,
+    folder_path: &str,
+    entries: Vec<ImageEntry>,
+    cancel: &Cancellation,
     mut on_progress: impl FnMut(ProgressInfo),
-) -> Result<(Vec<(ImageEntry, Vec<f32>)>, usize, usize), String> {
+) -> Result<Extraction, String> {
     let total = entries.len();
     let expected_len = expected_feature_len(&backend.model_info().config);
 
-    let mut resolved = resolve_cache_only(folder_path, entries, expected_len, &mut on_progress)?;
+    let mut resolved = resolve_cache_only(folder_path, entries, expected_len, cancel, &mut on_progress)?;
     let cache_hits = resolved.cache_hits;
     let mut cache_misses = 0usize;
 
@@ -596,12 +625,14 @@ pub fn extract_entries_with_progress(
             folder_path,
             total,
             cache_hits,
+            cancel,
             &mut on_progress,
         )?;
         cache_misses = extracted.len();
         resolved.items.extend(extracted);
     }
 
+    cancel.check()?;
     // Keep deterministic file-name order like the original
     resolved.items.sort_by(|a, b| a.0.file_name.cmp(&b.0.file_name));
 
@@ -645,34 +676,44 @@ fn extract_and_store_single(
 /// output tiles stay L2-resident while each tile is big enough for the
 /// threaded kernels to pay off. Falls back to a parallel scalar loop when
 /// dimensions don't line up (should not happen; guarded anyway).
-fn pairwise_best_similarity(sources: &[&[f32]], targets: &[&[f32]]) -> Vec<f32> {
+fn pairwise_best_similarity(
+    sources: &[&[f32]],
+    targets: &[&[f32]],
+    cancel: &Cancellation,
+) -> Result<Vec<f32>, String> {
+    cancel.check()?;
     let mut best = vec![f32::MIN; targets.len()];
     if sources.is_empty() || targets.is_empty() {
-        return best;
+        return Ok(best);
     }
     let dim = sources[0].len();
     if dim == 0 || sources.iter().any(|v| v.len() != dim) || targets.iter().any(|v| v.len() != dim) {
         // Mixed dimensions: compare each pair the slow but correct way
-        return targets
+        let mixed = targets
             .par_iter()
             .map(|t| {
                 sources
                     .iter()
+                    .take_while(|_| !cancel.requested())
                     .filter(|s| s.len() == t.len())
                     .map(|s| cosine_similarity(s, t))
                     .fold(f32::MIN, f32::max)
             })
             .collect();
+        cancel.check()?;
+        return Ok(mixed);
     }
 
     // Pack rows contiguously for the GEMM kernels.
     let (s, t) = (sources.len(), targets.len());
     let mut a: Vec<f32> = Vec::with_capacity(s * dim);
     for v in sources {
+        cancel.check()?;
         a.extend_from_slice(v);
     }
     let mut b: Vec<f32> = Vec::with_capacity(t * dim);
     for v in targets {
+        cancel.check()?;
         b.extend_from_slice(v);
     }
 
@@ -684,6 +725,7 @@ fn pairwise_best_similarity(sources: &[&[f32]], targets: &[&[f32]]) -> Vec<f32> 
     for tb in (0..t).step_by(TB) {
         let tn = (t - tb).min(TB);
         for sb in (0..s).step_by(SB) {
+            cancel.check()?;
             let sn = (s - sb).min(SB);
             // C (tn×sn, row-major) = B_block × A_blockᵀ, i.e. C[j][i] is the
             // dot product of target (tb+j) with source (sb+i). Row-major
@@ -713,7 +755,8 @@ fn pairwise_best_similarity(sources: &[&[f32]], targets: &[&[f32]]) -> Vec<f32> 
             }
         }
     }
-    best
+    cancel.check()?;
+    Ok(best)
 }
 
 /// Compare two resolved feature sets and build the sorted result list.
@@ -721,16 +764,19 @@ fn finish_compare(
     source_features: &mut [(ImageEntry, Vec<f32>)],
     target_features: &mut [(ImageEntry, Vec<f32>)],
     threshold: f32,
-) -> Vec<SimilarityResult> {
+    cancel: &Cancellation,
+) -> Result<Vec<SimilarityResult>, String> {
+    cancel.check()?;
     // All features share the expected dimension by construction; use the
     // first source's length as reference and drop stragglers defensively.
     let Some(dim) = source_features.first().map(|(_, f)| f.len()) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
 
     // Dot == cosine only for unit vectors; every writer normalizes, but
     // caches produced by other tools may not be. Idempotent and cheap.
     for (_, f) in source_features.iter_mut().chain(target_features.iter_mut()) {
+        cancel.check()?;
         if f.len() == dim {
             l2_normalize(f);
         }
@@ -751,7 +797,8 @@ fn finish_compare(
             .iter()
             .map(|&i| target_features[i].1.as_slice())
             .collect::<Vec<_>>(),
-    );
+        cancel,
+    )?;
 
     let mut results: Vec<SimilarityResult> = target_idx
         .iter()
@@ -773,7 +820,8 @@ fn finish_compare(
     // resolution, which made result counts in the hundreds take seconds.
     // Results come back immediately; the UI (or nothing, in the CLI) fetches
     // thumbnails lazily for visible items via get_thumbnails_batch.
-    results
+    cancel.check()?;
+    Ok(results)
 }
 
 /// Search for similar images within a folder.
@@ -813,7 +861,19 @@ pub fn search_similar_in_folder_with_snapshot_scoped(
     threshold: f32,
     on_progress: impl FnMut(ProgressInfo),
 ) -> Result<(Vec<SimilarityResult>, Option<crate::state::FolderSnapshot>), String> {
-    match search_similar_impl(Some(backend), None, source_path, folder_path, recursive, threshold, on_progress)
+    search_cancellable(backend, source_path, folder_path, recursive, threshold, &Cancellation::default(), on_progress)
+}
+
+pub fn search_cancellable(
+    backend: &dyn InferenceBackend,
+    source_path: &str,
+    folder_path: &str,
+    recursive: bool,
+    threshold: f32,
+    cancel: &Cancellation,
+    on_progress: impl FnMut(ProgressInfo),
+) -> Result<(Vec<SimilarityResult>, Option<crate::state::FolderSnapshot>), String> {
+    match search_similar_impl(FeatureSource::Model(backend), source_path, folder_path, recursive, threshold, cancel, on_progress)
     {
         Ok((CacheOnlyOutcome::Ready(results), snapshot)) => Ok((results, snapshot)),
         Ok((CacheOnlyOutcome::NeedsModel { .. }, _)) => {
@@ -834,7 +894,7 @@ pub fn search_similar_cache_only(
     threshold: f32,
     on_progress: impl FnMut(ProgressInfo),
 ) -> Result<CacheOnlyOutcome<Vec<SimilarityResult>>, String> {
-    search_similar_impl(None, Some(expected_len), source_path, folder_path, true, threshold, on_progress)
+    search_similar_impl(FeatureSource::CacheOnly(expected_len), source_path, folder_path, true, threshold, &Cancellation::default(), on_progress)
         .map(|(outcome, _)| outcome)
 }
 
@@ -917,29 +977,37 @@ pub fn rank_snapshot(
     results
 }
 
+enum FeatureSource<'a> {
+    Model(&'a dyn InferenceBackend),
+    CacheOnly(usize),
+}
+
+impl<'a> FeatureSource<'a> {
+    fn resolve(self) -> (Option<&'a dyn InferenceBackend>, usize) {
+        match self {
+            Self::Model(model) => (Some(model), expected_feature_len_for_backend(model)),
+            Self::CacheOnly(dim) => (None, dim),
+        }
+    }
+}
+
 fn search_similar_impl(
-    backend: Option<&dyn InferenceBackend>,
-    expected_len_override: Option<usize>,
+    features: FeatureSource<'_>,
     source_path: &str,
     folder_path: &str,
     recursive: bool,
     threshold: f32,
+    cancel: &Cancellation,
     mut on_progress: impl FnMut(ProgressInfo),
 ) -> Result<(CacheOnlyOutcome<Vec<SimilarityResult>>, Option<crate::state::FolderSnapshot>), String> {
-    let expected_len = match (backend, expected_len_override) {
-        (Some(b), _) => expected_feature_len(&b.model_info().config),
-        (None, Some(len)) => len,
-        (None, None) => {
-            return Err("Feature dimension unknown: no backend and no expected length".to_string())
-        }
-    };
+    let (backend, expected_len) = features.resolve();
 
     // Scan the folder once and load its cache; the same map also answers the
     // query image (recursive scans key every nested path in the root cache).
-    let entries = image_service::scan_folder(folder_path, recursive)?;
+    let entries = image_service::scan_cancellable(folder_path, recursive, cancel, |_| {})?;
     let total = entries.len();
     let conn = cache_service::open_cache(folder_path)?;
-    let map = cache_service::load_all_features(&conn, expected_len)?;
+    let map = cache_service::load_all_cancellable(&conn, expected_len, cancel)?;
 
     on_progress(ProgressInfo {
         total,
@@ -950,7 +1018,8 @@ fn search_similar_impl(
         elapsed_secs: 0.0,
         message: format!("Loading DINOv3 features: 0/{} images", total),
     });
-    let (mut folder_items, folder_misses, cache_hits) = split_entries_by_cache(entries, &map);
+    let (mut folder_items, folder_misses, cache_hits) = split_entries_by_cache(entries, &map, cancel);
+    cancel.check()?;
     on_progress(ProgressInfo {
         total,
         processed: cache_hits,
@@ -966,6 +1035,7 @@ fn search_similar_impl(
         ),
     });
 
+    cancel.check()?;
     // Query image: match it among the scanned entries first — WalkDir keys
     // the cache with its own separator style, so a Path-component comparison
     // is the only string-form-agnostic lookup. Fall back to the raw map
@@ -1003,6 +1073,7 @@ fn search_similar_impl(
             folder_path,
             total,
             cache_hits,
+            cancel,
             &mut on_progress,
         )?;
         folder_items.extend(extracted);
@@ -1010,6 +1081,7 @@ fn search_similar_impl(
 
     let mut results: Vec<SimilarityResult> = folder_items
         .iter()
+        .take_while(|_| !cancel.requested())
         .filter(|(entry, _)| {
             std::path::Path::new(&entry.path) != std::path::Path::new(source_path)
         })
@@ -1034,6 +1106,7 @@ fn search_similar_impl(
     results.sort_by(|a, b| b.similarity.partial_cmp(&a.similarity).unwrap_or(std::cmp::Ordering::Equal));
     // Thumbnails are fetched lazily by the UI, not blocking the result set
 
+    cancel.check()?;
     // Snapshot the resolved state for instant repeat searches. Built after
     // extraction writes drained (the writer thread joins before returning),
     // so the db identity captured now matches the in-memory items.
@@ -1064,7 +1137,19 @@ pub fn compare_folders_scoped(
     threshold: f32,
     on_progress: impl FnMut(ProgressInfo),
 ) -> Result<Vec<SimilarityResult>, String> {
-    match compare_folders_impl(Some(backend), None, source_folder, target_folder, recursive, threshold, on_progress) {
+    compare_cancellable(backend, source_folder, target_folder, recursive, threshold, &Cancellation::default(), on_progress)
+}
+
+pub fn compare_cancellable(
+    backend: &dyn InferenceBackend,
+    source_folder: &str,
+    target_folder: &str,
+    recursive: bool,
+    threshold: f32,
+    cancel: &Cancellation,
+    on_progress: impl FnMut(ProgressInfo),
+) -> Result<Vec<SimilarityResult>, String> {
+    match compare_folders_impl(FeatureSource::Model(backend), source_folder, target_folder, recursive, threshold, cancel, on_progress) {
         Ok(CacheOnlyOutcome::Ready(results)) => Ok(results),
         Ok(CacheOnlyOutcome::NeedsModel { .. }) => {
             unreachable!("backend provided, so NeedsModel cannot be returned")
@@ -1084,33 +1169,27 @@ pub fn compare_folders_cache_only(
     threshold: f32,
     on_progress: impl FnMut(ProgressInfo),
 ) -> Result<CacheOnlyOutcome<Vec<SimilarityResult>>, String> {
-    compare_folders_impl(None, Some(expected_len), source_folder, target_folder, true, threshold, on_progress)
+    compare_folders_impl(FeatureSource::CacheOnly(expected_len), source_folder, target_folder, true, threshold, &Cancellation::default(), on_progress)
 }
 
 fn compare_folders_impl(
-    backend: Option<&dyn InferenceBackend>,
-    expected_len_override: Option<usize>,
+    features: FeatureSource<'_>,
     source_folder: &str,
     target_folder: &str,
     recursive: bool,
     threshold: f32,
+    cancel: &Cancellation,
     mut on_progress: impl FnMut(ProgressInfo),
 ) -> Result<CacheOnlyOutcome<Vec<SimilarityResult>>, String> {
-    let expected_len = match (backend, expected_len_override) {
-        (Some(b), _) => expected_feature_len(&b.model_info().config),
-        (None, Some(len)) => len,
-        (None, None) => {
-            return Err("Feature dimension unknown: no backend and no expected length".to_string())
-        }
-    };
+    let (backend, expected_len) = features.resolve();
 
     // Source folder
-    let src_entries = image_service::scan_folder(source_folder, recursive)?;
-    let mut source = resolve_cache_only(source_folder, src_entries, expected_len, &mut on_progress)?;
+    let src_entries = image_service::scan_cancellable(source_folder, recursive, cancel, |_| {})?;
+    let mut source = resolve_cache_only(source_folder, src_entries, expected_len, cancel, &mut on_progress)?;
 
     // Target folder
-    let tgt_entries = image_service::scan_folder(target_folder, recursive)?;
-    let mut target = resolve_cache_only(target_folder, tgt_entries, expected_len, &mut on_progress)?;
+    let tgt_entries = image_service::scan_cancellable(target_folder, recursive, cancel, |_| {})?;
+    let mut target = resolve_cache_only(target_folder, tgt_entries, expected_len, cancel, &mut on_progress)?;
 
     let total_misses = source.misses.len() + target.misses.len();
 
@@ -1124,6 +1203,7 @@ fn compare_folders_impl(
                     source_folder,
                     source.cache_hits + miss_count,
                     source.cache_hits,
+                    cancel,
                     &mut on_progress,
                 )?;
                 source.items.extend(extracted);
@@ -1136,6 +1216,7 @@ fn compare_folders_impl(
                     target_folder,
                     target.cache_hits + miss_count,
                     target.cache_hits,
+                    cancel,
                     &mut on_progress,
                 )?;
                 target.items.extend(extracted);
@@ -1151,7 +1232,8 @@ fn compare_folders_impl(
         &mut source.items,
         &mut target.items,
         threshold,
-    )))
+        cancel,
+    )?))
 }
 
 /// (Thumbnails for search/compare results are generated on demand by the UI
@@ -1187,6 +1269,13 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_compare_does_not_return_partial_scores() {
+        let cancel = Cancellation::default();
+        cancel.cancel();
+        assert!(pairwise_best_similarity(&[&[1.]], &[&[1.]], &cancel).is_err());
+    }
+
+    #[test]
     fn test_pairwise_best_matches_naive() {
         let dim = 96;
         let mut rng = Lcg(42);
@@ -1195,7 +1284,7 @@ mod tests {
 
         let src_refs: Vec<&[f32]> = sources.iter().map(|v| v.as_slice()).collect();
         let tgt_refs: Vec<&[f32]> = targets.iter().map(|v| v.as_slice()).collect();
-        let got = pairwise_best_similarity(&src_refs, &tgt_refs);
+        let got = pairwise_best_similarity(&src_refs, &tgt_refs, &Cancellation::default()).unwrap();
 
         for (t, target) in targets.iter().enumerate() {
             let naive = sources
@@ -1214,7 +1303,7 @@ mod tests {
     fn test_pairwise_best_with_identical_vector() {
         let v = vec![1.0f32, 0.0, 0.0];
         let w = vec![0.0f32, 1.0, 0.0];
-        let best = pairwise_best_similarity(&[v.as_slice(), w.as_slice()], &[v.as_slice()]);
+        let best = pairwise_best_similarity(&[v.as_slice(), w.as_slice()], &[v.as_slice()], &Cancellation::default()).unwrap();
         assert!((best[0] - 1.0).abs() < 1e-6);
     }
 
@@ -1224,7 +1313,7 @@ mod tests {
         let b = vec![1.0f32, 0.0, 0.0];
         // One target has a different dim than the sources: the fallback must
         // skip mismatched pairs instead of misindexing the GEMM.
-        let best = pairwise_best_similarity(&[a.as_slice()], &[b.as_slice()]);
+        let best = pairwise_best_similarity(&[a.as_slice()], &[b.as_slice()], &Cancellation::default()).unwrap();
         assert_eq!(best[0], f32::MIN);
     }
 

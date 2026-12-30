@@ -18,6 +18,8 @@ Ctrl+O opens a folder, Ctrl+F focuses the filename filter and F5 rescans. Click 
 
 The library and matches use virtual rows with two rows of lookahead. A bounded queue feeds up to eight image workers. The cache holds at most 512 thumbnails of up to 224 pixels per side and releases GPUI atlas entries on eviction. Model operations and SQLite writes run off the UI thread. Reload the folder with F5 after external changes.
 
+During a folder scan, feature extraction, search or folder comparison, click **取消** in the toolbar or press **Esc**. Escape closes an open menu, preview or settings first. Cancellation lets the current inference batch and pending cache writes finish. Start **提取特征** again to reuse completed entries. Cancelling a folder scan keeps the previous library open. Model loading and cache maintenance have no cancel action.
+
 ## Feature cache
 
 Open a library, go to **设置 → 当前图片库的特征缓存**, choose a format and click **应用并压缩**. Each folder stores its choice in `.differ_cache.db`. New databases use lossless FP32. Applying the current precision also compacts the database. Clearing the cache deletes the database and resets this preference.

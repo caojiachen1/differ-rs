@@ -51,10 +51,16 @@ impl InferenceBackend for RustCudaBackend {
     fn stream_files(
         &self, paths: &[&str], emit: &mut dyn FnMut(usize, Result<Vec<f32>>),
     ) -> Option<Result<()>> {
+        self.stream_files_cancellable(paths, &std::sync::atomic::AtomicBool::new(false), emit)
+    }
+    fn stream_files_cancellable(
+        &self, paths: &[&str], cancel: &std::sync::atomic::AtomicBool,
+        emit: &mut dyn FnMut(usize, Result<Vec<f32>>),
+    ) -> Option<Result<()>> {
         Some((|| {
             self.model.as_ref().context("model not loaded")?
                 .lock().map_err(|_| anyhow::anyhow!("Rust CUDA lock poisoned"))?
-                .infer_files(paths, emit)
+                .infer_files_cancellable(paths, cancel, emit)
         })())
     }
 

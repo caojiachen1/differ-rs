@@ -139,7 +139,7 @@ impl Differ {
                 "\u{e8da}",
                 "打开文件夹",
                 true,
-                ready || self.busy == Some(Busy::Loading),
+                ready || (!self.scanning && self.busy == Some(Busy::Loading)),
                 cx,
                 |s, cx| s.pick(Pick::Library, cx),
             ))
@@ -156,9 +156,10 @@ impl Differ {
                     ready,
                     cx,
                     |s, cx| {
-                        s.recursive = !s.recursive;
-                        if !s.folder.is_empty() {
-                            s.scan(s.folder.clone(), cx)
+                        if s.folder.is_empty() {
+                            s.recursive = !s.recursive;
+                        } else {
+                            s.scan_with_recursion(s.folder.clone(), !s.recursive, cx)
                         }
                     },
                 )
@@ -173,15 +174,31 @@ impl Differ {
                     .text_color(rgb(SUB))
                     .child(self.folder.clone()),
             )
-            .child(button(
-                "extract",
-                "\u{e950}",
-                "提取特征",
-                false,
-                ready && !self.folder.is_empty() && !self.backend.is_empty(),
-                cx,
-                |s, cx| s.submit(Job::Extract, cx),
-            ))
+            .child(if let Some(cancel) = &self.cancellation {
+                button(
+                    "cancel-task",
+                    "\u{e711}",
+                    if cancel.requested() {
+                        "正在取消…"
+                    } else {
+                        "取消  Esc"
+                    },
+                    true,
+                    !cancel.requested(),
+                    cx,
+                    Self::cancel,
+                )
+            } else {
+                button(
+                    "extract",
+                    "\u{e950}",
+                    "提取特征",
+                    false,
+                    ready && !self.folder.is_empty() && !self.backend.is_empty(),
+                    cx,
+                    |s, cx| s.submit(Job::Extract, cx),
+                )
+            })
             .child(button(
                 "settings",
                 "\u{e713}",
@@ -198,7 +215,14 @@ impl Differ {
     }
     fn empty(&self, cx: &mut Context<Self>) -> Div {
         let start = self.folder.is_empty();
-        let title = if self.scanning {
+        let title = if self.scanning
+            && self
+                .cancellation
+                .as_ref()
+                .is_some_and(Cancellation::requested)
+        {
+            "正在取消…"
+        } else if self.scanning {
             "正在扫描文件夹…"
         } else if start {
             "打开文件夹，开始找相似图片"
