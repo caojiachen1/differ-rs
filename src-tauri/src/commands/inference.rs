@@ -1,10 +1,14 @@
 //! Inference-related Tauri commands.
 
 use std::path::{Path, PathBuf};
+#[cfg(feature = "webview")]
 use std::sync::Arc;
+#[cfg(feature = "webview")]
 use tauri::{AppHandle, Emitter, State};
 use crate::dinov3::InferenceBackend;
+#[cfg(feature = "webview")]
 use crate::state::{AppState, ProgressInfo, SimilarityResult};
+#[cfg(feature = "webview")]
 use crate::services::similarity_service;
 
 /// Event name for extraction progress updates.
@@ -25,7 +29,7 @@ pub fn resolve_model_path(backend: &str, explicit: Option<&str>) -> Result<PathB
     }
 
     let (env_var, file_names): (&str, &[&str]) = match backend {
-        "ggml" => ("GGML_MODEL_PATH", &["dinov3_vits16.bin"]),
+        "ggml" | "rust-cuda" => ("GGML_MODEL_PATH", &["dinov3_vits16.bin"]),
         "candle" => ("CANDLE_MODEL_PATH", &["dinov3_vits16.safetensors"]),
         // Prefer the unquantized F32 model, fall back to Q4
         _ => ("ONNX_MODEL_PATH", &["model.onnx", "model_q4.onnx"]),
@@ -66,6 +70,7 @@ pub fn resolve_model_path(backend: &str, explicit: Option<&str>) -> Result<PathB
 ///
 /// Prefers the workspace models/ directory (development), falls back to
 /// models/ next to the executable (production).
+#[cfg(any(feature="ggml",feature="onnx",feature="candle"))]
 fn default_models_dir() -> PathBuf {
     let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../models");
     if dev.exists() {
@@ -80,17 +85,25 @@ fn default_models_dir() -> PathBuf {
 }
 
 /// Download the model for a backend from ModelScope (blocking).
+#[cfg(any(feature="ggml",feature="onnx",feature="candle"))]
 pub fn download_model_for_backend(backend: &str) -> Result<PathBuf, String> {
     let dir = default_models_dir();
     log::info!("Auto-downloading {} model into {:?} ...", backend, dir);
     let result = match backend {
-        "ggml" => crate::dinov3::backend::ggml::GgmlBackend::download_model(&dir),
+        #[cfg(feature = "ggml")]
+        "ggml" | "rust-cuda" => crate::dinov3::backend::ggml::GgmlBackend::download_model(&dir),
+        #[cfg(feature = "onnx")]
         "onnx" => crate::dinov3::backend::onnx::OnnxBackend::download_model(&dir),
         #[cfg(feature = "candle")]
         "candle" => crate::dinov3::backend::candle::CandleBackend::download_model(&dir),
         other => return Err(format!("Unknown backend: {}", other)),
     };
     result.map_err(|e| format!("Failed to download {} model: {:#}", backend, e))
+}
+
+#[cfg(not(any(feature="ggml",feature="onnx",feature="candle")))]
+pub fn download_model_for_backend(_: &str) -> Result<PathBuf, String> {
+    Err("请在设置中选择本地 dinov3_vits16.bin 权重".into())
 }
 
 /// Derive the cached-feature dimension from the model file name WITHOUT
@@ -119,13 +132,17 @@ pub fn resolve_expected_feature_len(model_path: &Path) -> Option<usize> {
     Some(hidden_size)
 }
 
-/// Create and load an inference backend ("ggml", "onnx" or "candle").
+/// Create and load an enabled inference backend.
 pub fn create_backend(backend: &str, model_path: &Path) -> Result<Box<dyn InferenceBackend>, String> {
     let mut b: Box<dyn InferenceBackend> = match backend {
+        #[cfg(feature = "rust-cuda")]
+        "rust-cuda" => Box::new(crate::dinov3::backend::rust_cuda::RustCudaBackend::default()),
+        #[cfg(feature = "ggml")]
         "ggml" => Box::new(
             crate::dinov3::backend::ggml::GgmlBackend::new()
                 .with_feature_pool(crate::services::similarity_service::feature_pooling_enabled()),
         ),
+        #[cfg(feature = "onnx")]
         "onnx" => Box::new(crate::dinov3::backend::onnx::OnnxBackend::new()),
         #[cfg(feature = "candle")]
         "candle" => Box::new(crate::dinov3::backend::candle::CandleBackend::new()),
@@ -145,6 +162,7 @@ pub fn create_backend(backend: &str, model_path: &Path) -> Result<Box<dyn Infere
 ///
 /// If no model file is found locally (and no explicit path was given), the
 /// model is downloaded automatically from ModelScope first.
+#[cfg(feature = "webview")]
 #[tauri::command]
 pub async fn load_model(
     backend: Option<String>,
@@ -183,6 +201,7 @@ pub async fn load_model(
 }
 
 /// Get information about the currently loaded backend.
+#[cfg(feature = "webview")]
 #[tauri::command]
 pub async fn get_backend_info(state: State<'_, AppState>) -> Result<String, String> {
     let name = state.backend_name.lock().map_err(|e| e.to_string())?.clone();
@@ -197,6 +216,7 @@ pub async fn get_backend_info(state: State<'_, AppState>) -> Result<String, Stri
 ///
 /// Emits `extraction-progress` events while running; reuses the per-folder
 /// cache and extracts misses with the parallel pipeline.
+#[cfg(feature = "webview")]
 #[tauri::command]
 pub async fn extract_features(
     folder_path: String,
@@ -265,6 +285,7 @@ pub async fn extract_features(
 }
 
 /// Search for similar images.
+#[cfg(feature = "webview")]
 #[tauri::command]
 pub async fn search_similar(
     source_path: String,
@@ -334,6 +355,7 @@ pub async fn search_similar(
 }
 
 /// Compare images between two folders.
+#[cfg(feature = "webview")]
 #[tauri::command]
 pub async fn compare_folders(
     source_folder: String,

@@ -30,7 +30,10 @@ use differ_tauri_lib::state::ProgressInfo;
 
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
 enum BackendKind {
-    /// GGML (CUDA when available; recommended, fastest)
+    /// Rust ViT-S/16 with CUDA kernels and pooled output
+    #[cfg(feature = "rust-cuda")]
+    RustCuda,
+    /// GGML (CUDA when available)
     Ggml,
     /// ONNX Runtime (DirectML/CUDA/TensorRT)
     Onnx,
@@ -41,6 +44,8 @@ enum BackendKind {
 impl BackendKind {
     fn as_str(self) -> &'static str {
         match self {
+            #[cfg(feature = "rust-cuda")]
+            BackendKind::RustCuda => "rust-cuda",
             BackendKind::Ggml => "ggml",
             BackendKind::Onnx => "onnx",
             BackendKind::Candle => "candle",
@@ -119,7 +124,7 @@ enum Command {
     about = "DINOv3 image similarity: scan folders, extract features, find near-duplicates",
     after_help = "Exit codes: 0 success, 1 runtime error, 2 usage error.\n\
                   Add --json for machine-readable stdout (progress goes to stderr).\n\
-                  Tier/model flags apply to the ggml backend; other backends ignore them."
+                  Tier/model flags apply to ggml and rust-cuda; other backends ignore them."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -133,7 +138,7 @@ struct Cli {
     #[arg(long, global = true)]
     model: Option<PathBuf>,
 
-    /// GGML input resolution tier (ggml backend only)
+    /// Input resolution tier (ggml and rust-cuda)
     #[arg(long, value_enum, default_value_t = Tier::Fast, global = true)]
     tier: Tier,
 
@@ -175,9 +180,9 @@ impl Progress {
 
 fn build_backend(backend: BackendKind, model: &Option<PathBuf>, tier: Tier) -> Result<Box<dyn InferenceBackend>> {
     let kind = backend.as_str();
-    // Tier selection for the ggml backend is read from the environment at
+    // Tier selection for the ViT backends is read from the environment at
     // model creation; set it before constructing the backend.
-    if backend == BackendKind::Ggml {
+    if matches!(kind, "ggml" | "rust-cuda") {
         let value = match tier {
             Tier::Fast => "fast",
             Tier::Ultra => "ultra",

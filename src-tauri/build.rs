@@ -1,4 +1,5 @@
-fn main() {
+#[cfg(feature = "turbojpeg")]
+fn build_jpeg() {
     // Truncated-scan progressive JPEG decode shim: built from source and
     // linked against the jpeg-static library that turbojpeg-sys already
     // compiles and link-searches (links key injects the library directory
@@ -15,5 +16,11 @@ fn main() {
         println!("cargo:rustc-link-lib=dylib=advapi32");
     }
 
+}
+
+fn main() {
+    #[cfg(feature = "turbojpeg")]
+    build_jpeg();
+    #[cfg(feature = "webview")]
     tauri_build::build()
 }

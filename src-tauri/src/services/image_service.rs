@@ -211,19 +211,6 @@ fn thumbnail_dims(width: u32, height: u32, size: u32) -> (u32, u32) {
     }
 }
 
-/// Encode an RGB8 buffer as a JPEG, resizing to `tw x th` first.
-fn rgb_to_jpeg_thumbnail(pixels: Vec<u8>, w: u32, h: u32, tw: u32, th: u32) -> Result<Vec<u8>, String> {
-    let img = image::RgbImage::from_raw(w, h, pixels)
-        .ok_or_else(|| "decoded buffer does not match dimensions".to_string())?;
-    let resized = DynamicImage::ImageRgb8(img).thumbnail_exact(tw, th);
-    let mut buffer = Vec::new();
-    let encoder = JpegEncoder::new_with_quality(std::io::Cursor::new(&mut buffer), 80);
-    resized
-        .write_with_encoder(encoder)
-        .map_err(|e| format!("Failed to encode thumbnail: {}", e))?;
-    Ok(buffer)
-}
-
 /// JPEG fast path: libjpeg-turbo scaled DCT decode.
 ///
 /// Decodes straight at 1/8, 1/4 or 1/2 of the source resolution (the
@@ -232,7 +219,10 @@ fn rgb_to_jpeg_thumbnail(pixels: Vec<u8>, w: u32, h: u32, tw: u32, th: u32) -> R
 /// magnitude faster than decode-then-resize. `None` when the content is
 /// not baseline JPEG or scaled decoding doesn't apply (lossless JPEG,
 /// source too small).
-fn jpeg_thumbnail_fast(bytes: &[u8], size: u32) -> Option<Vec<u8>> {
+// libjpeg rounds each scaled dimension up. Preserve the thumbnail dimensions
+// calculated from the original aspect ratio to avoid one-pixel drift.
+#[cfg(feature = "turbojpeg")]
+fn jpeg_scaled(bytes: &[u8], size: u32) -> Option<(DynamicImage, (u32, u32))> {
     // Sniff JPEG magic from content (extension may lie, as elsewhere here)
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return None;
@@ -251,6 +241,7 @@ fn jpeg_thumbnail_fast(bytes: &[u8], size: u32) -> Option<Vec<u8>> {
         ScalingFactor::ONE_EIGHTH,
         ScalingFactor::ONE_QUARTER,
         ScalingFactor::ONE_HALF,
+        ScalingFactor::ONE,
     ] {
         let w = factor.scale(header.width);
         let h = factor.scale(header.height);
@@ -267,9 +258,54 @@ fn jpeg_thumbnail_fast(bytes: &[u8], size: u32) -> Option<Vec<u8>> {
             format: PixelFormat::RGB,
         };
         decompressor.decompress(bytes, img.as_deref_mut()).ok()?;
-        return rgb_to_jpeg_thumbnail(img.pixels, w as u32, h as u32, tw, th).ok();
+        return image::RgbImage::from_raw(w as u32, h as u32, img.pixels)
+            .map(|rgb| (DynamicImage::ImageRgb8(rgb), (tw, th)));
     }
     None
+}
+
+/// Decode just enough source pixels for display. Never re-encode on the
+/// native UI path. Preserve alpha for formats that support it.
+pub fn decode_for_display(image_path: &str, size: u32) -> Result<image::RgbaImage, String> {
+    let (img, (tw, th)) = read_scaled(image_path, size)?;
+    if img.width().max(img.height()) < size || (img.width(), img.height()) == (tw, th) {
+        return Ok(img.into_rgba8());
+    }
+    if let DynamicImage::ImageRgb8(rgb) = img {
+        use fast_image_resize::{images::Image, PixelType, ResizeOptions, ResizeAlg, FilterType, Resizer};
+        let src = Image::from_vec_u8(rgb.width(), rgb.height(), rgb.into_raw(), PixelType::U8x3)
+            .map_err(|e| e.to_string())?;
+        let mut dst = Image::new(tw, th, PixelType::U8x3);
+        let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
+        Resizer::new().resize(&src, &mut dst, &opts).map_err(|e| e.to_string())?;
+        let rgb = image::RgbImage::from_raw(tw, th, dst.into_vec()).ok_or("Invalid thumbnail dimensions")?;
+        Ok(DynamicImage::ImageRgb8(rgb).into_rgba8())
+    } else {
+        Ok(img.thumbnail_exact(tw, th).into_rgba8())
+    }
+}
+
+fn read_scaled(image_path: &str, size: u32) -> Result<(DynamicImage, (u32, u32)), String> {
+    // Detect the format from the file CONTENT, not the extension: web-saved
+    // files often carry mismatched extensions (png/avif/webp bytes named
+    // .jpg), and image::open trusts the extension and would fail to decode.
+    // Feature extraction already sniffs contents (load_from_memory), so this
+    // also fixes thumbnails missing for images that extract just fine.
+    let bytes = fs::read(image_path).map_err(|e| format!("Failed to read image: {}", e))?;
+
+    // JPEG (by content): scaled-DCT decode path, ~5-10x faster
+    #[cfg(feature = "turbojpeg")]
+    if let Some(thumb) = jpeg_scaled(&bytes, size) {
+        return Ok(thumb);
+    }
+
+    let img = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("Failed to detect image format: {}", e))?
+        .decode()
+        .map_err(|e| format!("Failed to decode image: {}", e))?;
+    let dims = thumbnail_dims(img.width(), img.height(), size);
+    Ok((img, dims))
 }
 
 /// Generate a thumbnail for an image.
@@ -281,25 +317,7 @@ fn jpeg_thumbnail_fast(bytes: &[u8], size: u32) -> Option<Vec<u8>> {
 /// # Returns
 /// JPEG-encoded thumbnail data as bytes.
 pub fn generate_thumbnail(image_path: &str, size: u32) -> Result<Vec<u8>, String> {
-    // Detect the format from the file CONTENT, not the extension: web-saved
-    // files often carry mismatched extensions (png/avif/webp bytes named
-    // .jpg), and image::open trusts the extension and would fail to decode.
-    // Feature extraction already sniffs contents (load_from_memory), so this
-    // also fixes thumbnails missing for images that extract just fine.
-    let bytes = fs::read(image_path).map_err(|e| format!("Failed to read image: {}", e))?;
-
-    // JPEG (by content): scaled-DCT decode path, ~5-10x faster
-    if let Some(thumb) = jpeg_thumbnail_fast(&bytes, size) {
-        return Ok(thumb);
-    }
-
-    let img = image::ImageReader::new(std::io::Cursor::new(&bytes))
-        .with_guessed_format()
-        .map_err(|e| format!("Failed to detect image format: {}", e))?
-        .decode()
-        .map_err(|e| format!("Failed to decode image: {}", e))?;
-
-    let (new_width, new_height) = thumbnail_dims(img.width(), img.height(), size);
+    let (img, (new_width, new_height)) = read_scaled(image_path, size)?;
 
     // Fast integer downsampling (much faster than Lanczos3, fine for thumbnails)
     let resized = img.thumbnail_exact(new_width, new_height);
@@ -391,6 +409,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "turbojpeg")]
     fn test_jpeg_thumbnail_fast_path() {
         let tmp = tempfile::tempdir().unwrap();
 
@@ -402,9 +421,12 @@ mod tests {
         });
         big.save(&big_path).unwrap();
         let bytes = fs::read(&big_path).unwrap();
-        let fast = jpeg_thumbnail_fast(&bytes, 150)
+        jpeg_scaled(&bytes, 150)
             .expect("scaled-DCT path must handle a plain 1200x900 JPEG");
+        let fast = generate_thumbnail(big_path.to_str().unwrap(), 150).unwrap();
         let decoded = image::load_from_memory(&fast).unwrap();
+        let native = decode_for_display(big_path.to_str().unwrap(), 150).unwrap();
+        assert_eq!(native.dimensions(), (150, 112));
         assert!(decoded.width() <= 150 && decoded.height() <= 150);
         assert_eq!((decoded.width(), decoded.height()), (150, 112));
 
@@ -413,13 +435,13 @@ mod tests {
         let small = image::RgbImage::from_pixel(100, 80, image::Rgb([1, 2, 3]));
         small.save(&small_path).unwrap();
         let small_bytes = fs::read(&small_path).unwrap();
-        assert!(jpeg_thumbnail_fast(&small_bytes, 150).is_none());
+        assert!(jpeg_scaled(&small_bytes, 150).is_none());
         // ...and generate_thumbnail still serves it through the generic path
         let thumb = generate_thumbnail(small_path.to_str().unwrap(), 150).unwrap();
         assert!(!thumb.is_empty());
 
         // Non-JPEG content is declined by the fast path
         let png_bytes = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
-        assert!(jpeg_thumbnail_fast(&png_bytes, 150).is_none());
+        assert!(jpeg_scaled(&png_bytes, 150).is_none());
     }
 }

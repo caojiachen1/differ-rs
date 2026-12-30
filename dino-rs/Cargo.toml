@@ -1,0 +1,14 @@
+[package]
+name = "dino-rs"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1"
+half = "2.7"
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "cublaslt", "nvrtc", "f16", "cuda-version-from-build-system", "fallback-dynamic-loading"] }
+image = { version = "0.25", default-features = false, features = ["jpeg","png","bmp","gif","webp"] }
+fast_image_resize = "6"
+rayon = "1"
+zune-jpeg = "0.5"
+libloading = "0.8"

@@ -1,6 +1,9 @@
 [workspace]
+default-members = ["desktop"]
 members = [
+    "desktop",
     "src-tauri",
+    "dino-rs",
 ]
 resolver = "2"
 

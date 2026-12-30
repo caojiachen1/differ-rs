@@ -7,6 +7,8 @@
 
 #[cfg(feature = "ggml")]
 pub mod ggml;
+#[cfg(feature = "rust-cuda")]
+pub mod rust_cuda;
 #[cfg(feature = "onnx")]
 pub mod onnx;
 #[cfg(feature = "candle")]

@@ -1,0 +1,130 @@
+//! Opt-in window benchmark. Only the benchmark driver passes generated fixture paths.
+use super::*;
+pub struct Probe {
+    started: Instant,
+    last: Instant,
+    frames: Vec<f64>,
+    stage: u8,
+    first: bool,
+    target: String,
+    decoded: usize,
+    pub hot: Vec<f64>,
+}
+impl Probe {
+    pub fn new(started: Instant) -> Option<Self> {
+        let mut args = std::env::args().skip(2);
+        if args.next().as_deref() != Some("--bench-ui") {
+            return None;
+        }
+        let target = args.next()?;
+        Some(Self {
+            started,
+            last: started,
+            frames: vec![],
+            first: true,
+            stage: 0,
+            target,
+            decoded: 0,
+            hot: vec![],
+        })
+    }
+    pub fn record(&self, message: String) {
+        println!(
+            "{:.2} ms    {message}",
+            self.started.elapsed().as_secs_f64() * 1000.
+        )
+    }
+}
+
+impl Differ {
+    pub fn tick(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut p) = self.probe.take() else {
+            return;
+        };
+        let now = Instant::now();
+        if p.first {
+            p.record("first_frame_callback".into());
+            p.first = false;
+        }
+        if p.started.elapsed() > Duration::from_secs(60) || self.error {
+            p.record(format!("FAILED {}", self.status));
+            cx.quit();
+            return;
+        }
+        match p.stage {
+            0 if self.photos.decoded >= 20 => {
+                p.record(format!("first_thumbnails={}", self.photos.decoded));
+                p.stage = 1;
+            }
+            1 if !self.blocked() => {
+                p.stage = 2;
+                p.decoded = self.photos.decoded;
+                self.grid.scroll_to_item_strict(1, ScrollStrategy::Top);
+            }
+            2 => {
+                p.frames.push((now - p.last).as_secs_f64() * 1000.);
+                let n = p.frames.len();
+                if n < 240 {
+                    self.grid.scroll_to_item_strict(n + 1, ScrollStrategy::Top);
+                } else {
+                    p.frames.sort_by(f64::total_cmp);
+                    p.record(format!("scroll_frames={n} thumbnails={} mean_ms={:.3} p50_ms={:.3} p95_ms={:.3} max_ms={:.3} scrollable={}",self.photos.decoded-p.decoded,p.frames.iter().sum::<f64>()/n as f64,p.frames[n/2],p.frames[n*95/100],p.frames[n-1],self.grid.is_scrollable()));
+                    self.grid.scroll_to_item_strict(0, ScrollStrategy::Top);
+                    p.stage = 3;
+                    self.submit(Job::Extract, cx);
+                }
+            }
+            3 if !self.blocked() => {
+                self.select(Position(Panel::Library, p.hot.len()), true, cx);
+                if p.hot.len() >= 19 {
+                    p.stage = 4;
+                }
+            }
+            4 if !self.blocked() => {
+                p.hot.sort_by(f64::total_cmp);
+                if p.hot.len() != 20 || self.results.len() < 15 {
+                    p.record("FAILED snapshot".into());
+                    cx.quit();
+                    return;
+                }
+                p.record(format!(
+                    "snapshot_p50_ms={:.3} snapshot_p95_ms={:.3}",
+                    p.hot[10], p.hot[18]
+                ));
+                self.target = p.target.clone();
+                self.submit(Job::Compare(self.target.clone()), cx);
+                p.stage = 5;
+            }
+            5 if !self.blocked() => {
+                let valid = self.results.len() == 32
+                    && self.results.iter().all(|p| p.score.unwrap_or(0.) > 0.999);
+                p.record(format!("compare_exact={valid}"));
+                self.search(cx);
+                p.stage = 6;
+            }
+            6 if !self.blocked() => {
+                let valid = self.results.iter().any(|r| r.score.unwrap_or(0.) > 0.999);
+                p.record(format!("cross_search_exact={valid}"));
+                self.search(cx);
+                p.stage = 7;
+            }
+            7 if !self.blocked() => {
+                p.record(format!("cross_snapshot={}", p.hot.len() == 21));
+                self.submit(Job::Load("rust-cuda", None), cx);
+                p.stage = 8;
+            }
+            8 if !self.blocked() => {
+                p.record(format!("backend={} finished", self.backend));
+                cx.quit();
+                return;
+            }
+            _ => {}
+        }
+        p.last = now;
+        self.probe = Some(p);
+        cx.on_next_frame(w, Self::tick);
+        if self.probe.as_ref().is_some_and(|p| p.stage == 2) {
+            cx.notify();
+        }
+    }
+}

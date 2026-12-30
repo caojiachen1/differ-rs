@@ -176,6 +176,7 @@ fn split_entries_by_cache(
     entries: Vec<ImageEntry>,
     map: &std::collections::HashMap<String, cache_service::CachedFeature>,
 ) -> (Vec<(ImageEntry, Vec<f32>)>, Vec<ImageEntry>, usize) {
+    if map.is_empty() { return (Vec::new(), entries, 0); }
     let resolved: Vec<Option<Vec<f32>>> = entries
         .par_iter()
         .map(|entry| cached_features_if_valid(map, &entry.path))
@@ -288,6 +289,75 @@ fn extract_misses_with_backend(
         }
     });
 
+    // Stream directly to capable backends. Indexed slots restore scan order
+    // even when decode times vary by orders of magnitude across a folder.
+    // Stripe sizes across workers within a bounded window. Each stripe
+    // schedules large files first, without front-loading all slow decodes.
+    let batch_size = backend.stream_batch_size();
+    let mut order: Vec<usize> = (0..misses.len()).collect();
+    if batch_size.is_some() {
+        for window in order.chunks_mut(2048) {
+            window.sort_unstable_by_key(|&i| std::cmp::Reverse(misses[i].file_size));
+            let sorted = window.to_vec();
+            let band = window.len().div_ceil(8);
+            let mut slots = window.iter_mut();
+            for offset in 0..band {
+                for &index in sorted.iter().skip(offset).step_by(band) {
+                    *slots.next().unwrap() = index;
+                }
+            }
+        }
+    }
+    let paths: Vec<_> = order.iter().map(|&i| misses[i].path.as_str()).collect();
+    let mut rows = Vec::new();
+    let mut writes = Vec::new();
+    let mut last_event = Instant::now();
+    let streaming = backend.stream_files(&paths, &mut |slot, result| {
+        let index = order[slot];
+        if rows.is_empty() {
+            rows.resize_with(misses.len(), || None);
+        }
+        processed += 1;
+        match result {
+            Ok(features) => {
+                let mut v = apply_feature_mode(features, model_config.hidden_size);
+                l2_normalize(&mut v);
+                writes.push((misses[index].path.clone(), v.clone()));
+                rows[index] = Some(v);
+                cache_misses += 1;
+                if writes.len() >= 192 && cache_tx.send(std::mem::take(&mut writes)).is_err() {
+                    log::warn!("Cache writer stopped");
+                }
+            }
+            Err(e) => log::warn!("Skipping unreadable input at index {}: {}", index, e),
+        }
+        // Sample complete groups, not the first row of a freshly returned batch.
+        if (cache_misses.is_multiple_of(batch_size.unwrap_or(1)) && last_event.elapsed().as_millis() >= 100)
+            || processed == total
+        {
+            let (ips, elapsed) = tracker.update(cache_misses);
+            last_event = Instant::now();
+            on_progress(ProgressInfo {
+                total, processed, cache_hits, cache_misses,
+                images_per_second: ips, elapsed_secs: elapsed,
+                message: format!("Extracting DINOv3 features: {}/{} images", processed, total),
+            });
+        }
+    });
+    if let Some(result) = streaming {
+        if !writes.is_empty() && cache_tx.send(writes).is_err() {
+            log::warn!("Cache writer stopped");
+        }
+        drop(cache_tx);
+        cache_writer.join().map_err(|_| "Cache writer panicked".to_string())?;
+        result.map_err(|e| format!("Streaming extraction failed: {e:#}"))?;
+        return Ok(misses
+            .into_iter()
+            .zip(rows)
+            .filter_map(|(entry, v)| v.map(|v| (entry, v)))
+            .collect());
+    }
+
     // File reads run 2 chunks ahead on helper threads while the backend
     // pipeline processes the current chunk (reads would otherwise leave the
     // GPU idle between chunks). Within a chunk, reads run in parallel and
@@ -398,7 +468,7 @@ fn extract_misses_with_backend(
         results.extend(chunk_results);
 
         {
-            let (ips, elapsed) = tracker.update(processed);
+            let (ips, elapsed) = tracker.update(cache_misses);
             on_progress(ProgressInfo {
                 total,
                 processed,
@@ -434,9 +504,21 @@ pub fn extract_features_for_folder_with_progress(
     backend: &dyn InferenceBackend,
     folder_path: &str,
     recursive: bool,
-    mut on_progress: impl FnMut(ProgressInfo),
+    on_progress: impl FnMut(ProgressInfo),
 ) -> Result<(Vec<(ImageEntry, Vec<f32>)>, usize, usize), String> {
     let entries = image_service::scan_folder(folder_path, recursive)?;
+    extract_entries_with_progress(backend, folder_path, entries, on_progress)
+}
+
+/// Run the regular extraction pipeline with an explicit cache destination.
+/// The headless benchmark supplies a disposable directory instead of touching
+/// the user's live feature database.
+pub fn extract_entries_with_progress(
+    backend: &dyn InferenceBackend,
+    folder_path: &str,
+    entries: Vec<ImageEntry>,
+    mut on_progress: impl FnMut(ProgressInfo),
+) -> Result<(Vec<(ImageEntry, Vec<f32>)>, usize, usize), String> {
     let total = entries.len();
     let expected_len = expected_feature_len(&backend.model_info().config);
 
@@ -656,7 +738,19 @@ pub fn search_similar_in_folder_with_snapshot(
     threshold: f32,
     on_progress: impl FnMut(ProgressInfo),
 ) -> Result<(Vec<SimilarityResult>, Option<crate::state::FolderSnapshot>), String> {
-    match search_similar_impl(Some(backend), None, source_path, folder_path, threshold, on_progress)
+    search_similar_in_folder_with_snapshot_scoped(backend, source_path, folder_path, true, threshold, on_progress)
+}
+
+/// Like [search_similar_in_folder_with_snapshot], respecting the folder recursion setting.
+pub fn search_similar_in_folder_with_snapshot_scoped(
+    backend: &dyn InferenceBackend,
+    source_path: &str,
+    folder_path: &str,
+    recursive: bool,
+    threshold: f32,
+    on_progress: impl FnMut(ProgressInfo),
+) -> Result<(Vec<SimilarityResult>, Option<crate::state::FolderSnapshot>), String> {
+    match search_similar_impl(Some(backend), None, source_path, folder_path, recursive, threshold, on_progress)
     {
         Ok((CacheOnlyOutcome::Ready(results), snapshot)) => Ok((results, snapshot)),
         Ok((CacheOnlyOutcome::NeedsModel { .. }, _)) => {
@@ -677,7 +771,7 @@ pub fn search_similar_cache_only(
     threshold: f32,
     on_progress: impl FnMut(ProgressInfo),
 ) -> Result<CacheOnlyOutcome<Vec<SimilarityResult>>, String> {
-    search_similar_impl(None, Some(expected_len), source_path, folder_path, threshold, on_progress)
+    search_similar_impl(None, Some(expected_len), source_path, folder_path, true, threshold, on_progress)
         .map(|(outcome, _)| outcome)
 }
 
@@ -710,9 +804,12 @@ pub fn search_snapshot(
     source_path: &str,
     threshold: f32,
 ) -> Option<Vec<SimilarityResult>> {
-    let source_idx = snapshot.items.iter().position(|(entry, _)| {
-        std::path::Path::new(&entry.path) == std::path::Path::new(source_path)
-    })?;
+    // The native desktop passes the exact scanned path. Avoid parsing path
+    // components on every candidate, keeping a separator-tolerant fallback.
+    let source_idx = snapshot.items.iter().position(|(e, _)| e.path == source_path)
+        .or_else(|| snapshot.items.iter().position(|(entry, _)| {
+            std::path::Path::new(&entry.path) == std::path::Path::new(source_path)
+        }))?;
     let (source_entry, source_features) = &snapshot.items[source_idx];
 
     // The query file must be unchanged since the snapshot was built
@@ -730,13 +827,19 @@ pub fn search_snapshot(
         return None;
     }
 
-    let source_path_norm = std::path::Path::new(source_path);
-    let mut results: Vec<SimilarityResult> = snapshot
-        .items
-        .par_iter()
-        .filter(|(entry, _)| std::path::Path::new(&entry.path) != source_path_norm)
-        .filter_map(|(entry, features)| {
-            if features.len() != source_features.len() {
+    Some(rank_snapshot(snapshot, source_features, Some(source_idx), threshold))
+}
+
+/// Rank an already normalized query, optionally excluding its own row.
+pub fn rank_snapshot(
+    snapshot: &crate::state::FolderSnapshot,
+    source_features: &[f32],
+    exclude: Option<usize>,
+    threshold: f32,
+) -> Vec<SimilarityResult> {
+    let mut results: Vec<SimilarityResult> = snapshot.items.par_iter().enumerate()
+        .filter_map(|(index, (entry, features))| {
+            if Some(index) == exclude || features.len() != source_features.len() {
                 return None;
             }
             let similarity = cosine_similarity(source_features, features);
@@ -746,11 +849,9 @@ pub fn search_snapshot(
                 similarity,
                 thumbnail: None,
             })
-        })
-        .collect();
-
-    results.sort_by(|a, b| b.similarity.partial_cmp(&a.similarity).unwrap_or(std::cmp::Ordering::Equal));
-    Some(results)
+        }).collect();
+    results.sort_by(|a, b| b.similarity.total_cmp(&a.similarity));
+    results
 }
 
 fn search_similar_impl(
@@ -758,6 +859,7 @@ fn search_similar_impl(
     expected_len_override: Option<usize>,
     source_path: &str,
     folder_path: &str,
+    recursive: bool,
     threshold: f32,
     mut on_progress: impl FnMut(ProgressInfo),
 ) -> Result<(CacheOnlyOutcome<Vec<SimilarityResult>>, Option<crate::state::FolderSnapshot>), String> {
@@ -771,7 +873,7 @@ fn search_similar_impl(
 
     // Scan the folder once and load its cache; the same map also answers the
     // query image (recursive scans key every nested path in the root cache).
-    let entries = image_service::scan_folder(folder_path, true)?;
+    let entries = image_service::scan_folder(folder_path, recursive)?;
     let total = entries.len();
     let conn = cache_service::open_cache(folder_path)?;
     let map = cache_service::load_all_features(&conn, expected_len)?;
@@ -822,6 +924,10 @@ fn search_similar_impl(
         };
         (extract_and_store_single(b, source_path, &conn)?, false)
     };
+    // Close the WAL connection before recording the snapshot identity.
+    // Its final checkpoint may change the main DB timestamp and size.
+    drop(conn);
+    drop(map);
     let total_misses = folder_misses.len() + usize::from(!source_was_hit);
 
     if !folder_misses.is_empty() {
@@ -883,7 +989,19 @@ pub fn compare_folders(
     threshold: f32,
     on_progress: impl FnMut(ProgressInfo),
 ) -> Result<Vec<SimilarityResult>, String> {
-    match compare_folders_impl(Some(backend), None, source_folder, target_folder, threshold, on_progress) {
+    compare_folders_scoped(backend, source_folder, target_folder, true, threshold, on_progress)
+}
+
+/// Like [compare_folders], respecting the folder recursion setting.
+pub fn compare_folders_scoped(
+    backend: &dyn InferenceBackend,
+    source_folder: &str,
+    target_folder: &str,
+    recursive: bool,
+    threshold: f32,
+    on_progress: impl FnMut(ProgressInfo),
+) -> Result<Vec<SimilarityResult>, String> {
+    match compare_folders_impl(Some(backend), None, source_folder, target_folder, recursive, threshold, on_progress) {
         Ok(CacheOnlyOutcome::Ready(results)) => Ok(results),
         Ok(CacheOnlyOutcome::NeedsModel { .. }) => {
             unreachable!("backend provided, so NeedsModel cannot be returned")
@@ -903,7 +1021,7 @@ pub fn compare_folders_cache_only(
     threshold: f32,
     on_progress: impl FnMut(ProgressInfo),
 ) -> Result<CacheOnlyOutcome<Vec<SimilarityResult>>, String> {
-    compare_folders_impl(None, Some(expected_len), source_folder, target_folder, threshold, on_progress)
+    compare_folders_impl(None, Some(expected_len), source_folder, target_folder, true, threshold, on_progress)
 }
 
 fn compare_folders_impl(
@@ -911,6 +1029,7 @@ fn compare_folders_impl(
     expected_len_override: Option<usize>,
     source_folder: &str,
     target_folder: &str,
+    recursive: bool,
     threshold: f32,
     mut on_progress: impl FnMut(ProgressInfo),
 ) -> Result<CacheOnlyOutcome<Vec<SimilarityResult>>, String> {
@@ -923,11 +1042,11 @@ fn compare_folders_impl(
     };
 
     // Source folder
-    let src_entries = image_service::scan_folder(source_folder, true)?;
+    let src_entries = image_service::scan_folder(source_folder, recursive)?;
     let mut source = resolve_cache_only(source_folder, src_entries, expected_len, &mut on_progress)?;
 
     // Target folder
-    let tgt_entries = image_service::scan_folder(target_folder, true)?;
+    let tgt_entries = image_service::scan_folder(target_folder, recursive)?;
     let mut target = resolve_cache_only(target_folder, tgt_entries, expected_len, &mut on_progress)?;
 
     let total_misses = source.misses.len() + target.misses.len();

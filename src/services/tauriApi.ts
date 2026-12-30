@@ -78,9 +78,9 @@ export const api = {
     invoke<void>('show_in_folder', { path }),
 
   /**
-   * Load the DINOv3 model with the given backend ('ggml' | 'onnx' | 'candle')
+   * Load the DINOv3 model with the given backend ('ggml' | 'rust-cuda' | 'onnx' | 'candle')
    */
-  loadModel: (backend?: 'ggml' | 'onnx' | 'candle', modelPath?: string): Promise<string> =>
+  loadModel: (backend?: 'ggml' | 'rust-cuda' | 'onnx' | 'candle', modelPath?: string): Promise<string> =>
     invoke<string>('load_model', { backend: backend || null, modelPath: modelPath || null }),
 
   /**

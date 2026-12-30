@@ -41,6 +41,16 @@ pub trait InferenceBackend: Send + Sync {
         images.iter().map(|img| self.extract_features(img)).collect()
     }
 
+    /// Rows returned per complete streaming inference call, if supported.
+    fn stream_batch_size(&self) -> Option<usize> { None }
+
+    /// Optional streaming path. Emit exactly one result per input index on
+    /// success. Returning None means this backend uses batch_extract instead.
+    fn stream_files(
+        &self, _paths: &[&str],
+        _emit: &mut dyn FnMut(usize, anyhow::Result<Vec<f32>>),
+    ) -> Option<anyhow::Result<()>> { None }
+
     /// Return information about the currently loaded model.
     fn model_info(&self) -> ModelInfo;
 }

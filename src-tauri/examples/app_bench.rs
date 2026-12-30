@@ -3,7 +3,7 @@
 //! batch_extract -> L2 normalize -> SQLite cache write), minus IPC.
 //!
 //! Usage:
-//!   cargo run --release -p differ-tauri --example app_bench -- [folder] [rounds]
+//!   cargo run --release -p differ-tauri --example app_bench -- [folder] [rounds] [ggml|rust-cuda]
 //!
 //! Default folder: test/. The first (cold) round extracts everything and
 //! measures extraction throughput; a second (warm) round measures the
@@ -12,7 +12,6 @@
 use std::time::Instant;
 
 use differ_tauri_lib::commands::inference::resolve_model_path;
-use differ_tauri_lib::dinov3::InferenceBackend;
 use differ_tauri_lib::services::{cache_service, similarity_service};
 use differ_tauri_lib::state::ProgressInfo;
 
@@ -23,20 +22,17 @@ fn main() {
 
     println!("=== app_bench: folder {} ===\n", folder);
 
-    // Load the GGML backend the same way the app does (pooled CLS features,
+    // Load the selected backend the same way the app does (pooled CLS features,
     // matching feature_pooling_enabled() in similarity_service)
-    let model_path = resolve_model_path("ggml", None).expect("model not found");
-    let mut backend =
-        differ_tauri_lib::dinov3::backend::ggml::GgmlBackend::new().with_feature_pool(true);
-    backend
-        .load_model(&model_path)
+    let kind = args.get(3).map(String::as_str).unwrap_or("ggml");
+    let model_path = resolve_model_path(kind, None).expect("model not found");
+    let backend = differ_tauri_lib::commands::inference::create_backend(kind, &model_path)
         .expect("failed to load model");
-    let backend: Box<dyn differ_tauri_lib::dinov3::InferenceBackend> = Box::new(backend);
     let info = backend.model_info();
     println!(
         "[backend] {} (feature dim {})",
         info.name,
-        info.config.output_dim()
+        similarity_service::expected_feature_len_for_backend(backend.as_ref())
     );
 
     // Diagnostics: how many images does the scanner actually see?

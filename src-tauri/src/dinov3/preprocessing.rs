@@ -30,6 +30,7 @@ use fast_image_resize::{
     images::Image as FirImage, FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
 };
 use image::DynamicImage;
+#[cfg(feature = "turbojpeg")]
 use turbojpeg::{Decompressor, PixelFormat, ScalingFactor};
 
 use crate::dinov3::config::ModelConfig;
@@ -119,6 +120,9 @@ pub fn preprocess_image_into(
 /// Decode raw bytes to packed RGB8, choosing the cheapest decoder for the
 /// image class (see module docs). Returns (width, height, RGB8 pixels).
 fn decode_to_rgb8(image_data: &[u8], spec: &PreprocessSpec) -> Result<(u32, u32, Vec<u8>)> {
+    #[cfg(not(feature = "turbojpeg"))]
+    let _ = spec;
+    #[cfg(feature = "turbojpeg")]
     if spec.scaled_decode && image_data.len() >= 2 && image_data[0] == 0xFF && image_data[1] == 0xD8
     {
         if let Some(decoded) = decode_jpeg_fast(image_data, spec.width, spec.height) {
@@ -134,6 +138,7 @@ fn decode_to_rgb8(image_data: &[u8], spec: &PreprocessSpec) -> Result<(u32, u32,
 /// large progressive JPEGs stay on this path). Returns None when the fast
 /// path does not apply (lossless, decode error) and the caller must fall
 /// back to the `image` crate.
+#[cfg(feature = "turbojpeg")]
 fn decode_jpeg_fast(image_data: &[u8], target_w: u32, target_h: u32) -> Option<(u32, u32, Vec<u8>)> {
     let mut decompressor = Decompressor::new().ok()?;
     let header = decompressor.read_header(image_data).ok()?;

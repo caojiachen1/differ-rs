@@ -26,7 +26,7 @@ import {
 } from '@fluentui/react-icons';
 import { api } from '../services/tauriApi';
 
-export type BackendKind = 'ggml' | 'onnx' | 'candle';
+export type BackendKind = 'ggml' | 'rust-cuda' | 'onnx' | 'candle';
 
 interface SettingsDialogProps {
   open: boolean;
@@ -92,7 +92,8 @@ export function SettingsDialog({
                 onChange={(_, data) => setBackend(data.value as BackendKind)}
                 style={{ marginBottom: 8 }}
               >
-                <Radio value="ggml" label="GGML (CUDA, fastest)" />
+                <Radio value="ggml" label="GGML (CUDA)" />
+                <Radio value="rust-cuda" label="Rust (CUDA, CLS)" />
                 <Radio value="onnx" label="ONNX Runtime" />
                 <Radio value="candle" label="Candle (CUDA)" />
               </RadioGroup>
@@ -102,7 +103,7 @@ export function SettingsDialog({
                   <Input
                     id="model-path"
                     placeholder={
-                      backend === 'ggml'
+                      backend === 'ggml' || backend === 'rust-cuda'
                         ? 'models/dinov3_vits16.bin'
                         : backend === 'candle'
                           ? 'models/dinov3_vits16.safetensors'

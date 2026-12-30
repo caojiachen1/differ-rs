@@ -8,6 +8,12 @@ pub mod dinov3;
 pub mod services;
 pub mod state;
 
+#[cfg(feature = "webview")]
+pub use webview::run;
+
+#[cfg(feature = "webview")]
+mod webview {
+use super::*;
 use std::sync::Arc;
 use state::AppState;
 use commands::{
@@ -90,4 +96,5 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
 }

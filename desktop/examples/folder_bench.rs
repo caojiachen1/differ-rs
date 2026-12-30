@@ -1,0 +1,107 @@
+//! Read-only folder timing. Feature writes go to a fresh temporary database.
+//! Usage: folder_bench <folder> [limit] [rounds] [rust-cuda|ggml]
+use core_engine::{
+    commands::inference::{create_backend, resolve_model_path},
+    services::{image_service, similarity_service},
+};
+use std::time::Instant;
+fn main() -> Result<(), String> {
+    let args: Vec<_> = std::env::args().collect();
+    let folder = args.get(1).ok_or("missing benchmark folder")?;
+    let limit = args
+        .get(2)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4096usize);
+    let rounds = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1usize);
+    let kind = args.get(4).map(String::as_str).unwrap_or("rust-cuda");
+    let model = create_backend(kind, &resolve_model_path(kind, None)?)?;
+    for _ in 0..rounds {
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let t = Instant::now();
+        let mut entries = image_service::scan_folder(folder, true).map_err(|_| "scan failed")?;
+        println!(
+            "scan_count={} scan_ms={:.2}",
+            entries.len(),
+            t.elapsed().as_secs_f64() * 1000.
+        );
+        entries.truncate(limit);
+        let n = entries.len();
+        let start = Instant::now();
+        let mut last = 0;
+        let (items, hits, misses) = similarity_service::extract_entries_with_progress(
+            model.as_ref(),
+            tmp.path().to_str().unwrap(),
+            entries,
+            |p| {
+                if p.cache_misses > 0 && (last == 0 || p.processed - last >= 1024) {
+                    println!(
+                        "done={} rolling_ips={:.0} elapsed_ms={:.1}",
+                        p.processed,
+                        p.images_per_second,
+                        start.elapsed().as_secs_f64() * 1000.
+                    );
+                    last = p.processed;
+                }
+            },
+        )
+        .map_err(|_| "extraction failed")?;
+        let secs = start.elapsed().as_secs_f64();
+        println!(
+            "success={} skipped={} hits={} seconds={:.3} new_ips={:.1}",
+            items.len(),
+            n - items.len(),
+            hits,
+            secs,
+            misses as f64 / secs
+        );
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_engine::services::similarity_service::extract_features_for_folder_with_progress;
+
+    #[test]
+    #[ignore = "requires local ViT-S/16 weights and CUDA"]
+    fn mixed_cache_and_broken_input() -> Result<(), String> {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().to_str().unwrap();
+        let model = create_backend("rust-cuda", &resolve_model_path("rust-cuda", None)?)?;
+        let save = |n: u8| {
+            let path = tmp.path().join(format!("{n:03}.png"));
+            image::RgbImage::from_pixel(64, 32, image::Rgb([n, 0, 180]))
+                .save(path)
+                .unwrap()
+        };
+        for i in 0..49 {
+            save(i);
+        }
+        let (first, hits, misses) =
+            extract_features_for_folder_with_progress(model.as_ref(), folder, false, |_| {})?;
+        assert_eq!((first.len(), hits, misses), (49, 0, 49));
+        std::fs::write(tmp.path().join("broken.jpg"), b"invalid").unwrap();
+        save(50);
+        let mut last = None;
+        let (second, hits, misses) =
+            extract_features_for_folder_with_progress(model.as_ref(), folder, false, |p| {
+                last = Some(p)
+            })?;
+        assert_eq!((second.len(), hits, misses), (50, 49, 1));
+        let p = last.unwrap();
+        assert_eq!(
+            (p.total, p.processed, p.cache_misses, p.cache_hits),
+            (51, 51, 1, 49)
+        );
+        assert!((p.images_per_second * p.elapsed_secs - 1.).abs() < 0.01);
+        assert!(
+            second
+                .iter()
+                .take(49)
+                .zip(&first)
+                .all(|(a, b)| a.0.path == b.0.path && a.1 == b.1)
+        );
+        assert_eq!(second.last().unwrap().0.file_name, "050.png");
+        Ok(())
+    }
+}
