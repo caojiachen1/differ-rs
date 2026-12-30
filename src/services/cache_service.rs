@@ -6,6 +6,7 @@
 mod codec;
 use crate::state::CacheStats;
 use codec::Codec;
+use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -197,7 +198,7 @@ fn get_cache_path(folder_path: &str) -> String {
 
 /// Convert a file's mtime to Windows FILETIME (100ns ticks since 1601-01-01),
 /// matching .NET `FileInfo.LastWriteTimeUtc.ToFileTimeUtc()`.
-fn to_filetime(t: SystemTime) -> i64 {
+pub(super) fn to_filetime(t: SystemTime) -> i64 {
     match t.duration_since(UNIX_EPOCH) {
         Ok(d) => FILETIME_UNIX_DIFF + (d.as_nanos() / 100) as i64,
         Err(e) => FILETIME_UNIX_DIFF - (e.duration().as_nanos() / 100) as i64,
@@ -302,23 +303,45 @@ pub(super) fn load_all_cancellable(
     let mut stmt = conn.prepare(sql).map_err(sql_error)?;
     let mut rows = stmt.query([expected_len]).map_err(sql_error)?;
     let mut map = HashMap::new();
-    while let Some(row) = rows.next().map_err(sql_error)? {
+    // SQLite owns each blob only until the next step. Batch a bounded
+    // number of rows so CPU workers can verify, unpack and normalize them.
+    let mut batch = Vec::new();
+    let mut exhausted = false;
+    while !exhausted {
+        let mut bytes = 0;
+        while batch.len() < 4096 && bytes < 4 << 20 {
+            cancel.check()?;
+            let Some(row) = rows.next().map_err(sql_error)? else {
+                exhausted = true;
+                break;
+            };
+            let data: Vec<u8> = row.get(4).map_err(sql_error)?;
+            bytes += data.len();
+            batch.push((
+                layout.path(row.get(0).map_err(sql_error)?),
+                row.get(1).map_err(sql_error)?,
+                row.get(2).map_err(sql_error)?,
+                row.get(3).map_err(sql_error)?,
+                data,
+                None,
+            ));
+        }
+        batch.par_iter_mut().with_min_len(32).for_each(|row| {
+            row.5 = layout.decode(expected_len, row.3, &row.4);
+        });
         cancel.check()?;
-        let bytes = row
-            .get_ref(4)
-            .map_err(sql_error)?
-            .as_blob()
-            .map_err(|e| e.to_string())?;
-        if let Some(features) = layout.decode(expected_len, row.get(3).map_err(sql_error)?, bytes) {
-            let path = layout.path(row.get(0).map_err(sql_error)?);
-            map.insert(
-                path,
-                CachedFeature {
-                    file_size: row.get(1).map_err(sql_error)?,
-                    last_modified: row.get(2).map_err(sql_error)?,
-                    features,
-                },
-            );
+        map.reserve(batch.len());
+        for (path, file_size, last_modified, _, _, result) in batch.drain(..) {
+            if let Some(features) = result {
+                map.insert(
+                    path,
+                    CachedFeature {
+                        file_size,
+                        last_modified,
+                        features,
+                    },
+                );
+            }
         }
     }
     Ok(map)

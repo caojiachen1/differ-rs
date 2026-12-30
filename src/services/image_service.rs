@@ -105,8 +105,8 @@ pub fn scan_cancellable(
         };
 
         let file_path = entry.path();
-        let modified = metadata.modified()
-            .ok()
+        let timestamp = metadata.modified().ok();
+        let modified = timestamp
             .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or(0);
@@ -118,6 +118,7 @@ pub fn scan_cancellable(
                 .unwrap_or_default(),
             file_size: metadata.len(),
             modified,
+            modified_filetime: timestamp.map(super::cache_service::to_filetime),
             thumbnail: None,
         });
 

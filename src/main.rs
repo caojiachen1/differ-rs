@@ -63,7 +63,7 @@ struct Differ {
     recursive: bool,
     catalog: Catalog,
     shown: Vec<usize>,
-    results: Vec<Photo>,
+    results: engine::Matches,
     source: Option<Photo>,
     photos: Photos,
     grid: UniformListScrollHandle,
@@ -162,7 +162,7 @@ impl Differ {
                 names: vec![],
             },
             shown: vec![],
-            results: vec![],
+            results: Default::default(),
             source: None,
             photos,
             grid: UniformListScrollHandle::new(),
@@ -510,11 +510,11 @@ impl Differ {
         })
         .detach()
     }
-    fn photo(&self, p: Position) -> Option<&Photo> {
+    fn photo(&self, p: Position) -> Option<Photo> {
         match p.0 {
-            Panel::Library => self.catalog.photos.get(*self.shown.get(p.1)?),
+            Panel::Library => self.catalog.photos.get(*self.shown.get(p.1)?).cloned(),
             Panel::Results => self.results.get(p.1),
-            Panel::Source => self.source.as_ref(),
+            Panel::Source => self.source.clone(),
         }
     }
     fn count(&self, p: Panel) -> usize {
@@ -528,7 +528,7 @@ impl Differ {
         if self.blocked() {
             return;
         }
-        let Some(photo) = self.photo(pos).cloned() else {
+        let Some(photo) = self.photo(pos) else {
             return;
         };
         self.reset_results();
@@ -543,7 +543,7 @@ impl Differ {
         }
     }
     fn view(&mut self, pos: Position, cx: &mut Context<Self>) {
-        if let Some(p) = self.photo(pos).cloned() {
+        if let Some(p) = self.photo(pos) {
             self.menu = None;
             self.preview = Some(pos);
             self.photos.enlarge(p.path, cx);

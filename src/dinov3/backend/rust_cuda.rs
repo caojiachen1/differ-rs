@@ -48,6 +48,11 @@ impl InferenceBackend for RustCudaBackend {
     fn stream_batch_size(&self) -> Option<usize> {
         Some(self.batch.max(1))
     }
+    fn search_index(&self, rows: &[&[f32]]) -> Result<Option<dino_rs::SearchIndex>> {
+        self.model.as_ref().context("model not loaded")?
+            .lock().map_err(|_| anyhow::anyhow!("Rust CUDA lock poisoned"))?
+            .search_index(rows).map(Some)
+    }
     fn stream_files(
         &self, paths: &[&str], emit: &mut dyn FnMut(usize, Result<Vec<f32>>),
     ) -> Option<Result<()>> {

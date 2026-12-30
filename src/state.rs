@@ -23,7 +23,10 @@ pub struct FolderSnapshot {
     /// When this snapshot was (re)built; bounds memory via eviction.
     pub loaded_at: Instant,
     /// Every image whose features resolved (cache hit or extracted).
-    pub items: Vec<(ImageEntry, Vec<f32>)>,
+    pub(crate) entries: std::sync::Arc<Vec<ImageEntry>>,
+    pub(crate) features: Vec<Vec<f32>>,
+    pub(crate) positions: HashMap<std::path::PathBuf, usize>,
+    pub(crate) gpu: std::sync::Mutex<Option<dino_rs::SearchIndex>>,
 }
 
 impl FolderSnapshot {
@@ -46,10 +49,11 @@ pub fn store_snapshot(
     folder: String,
     snapshot: FolderSnapshot,
 ) {
+    snapshots.remove(&folder);
     while snapshots.len() >= MAX_FOLDER_SNAPSHOTS {
         let oldest = snapshots
             .iter()
-            .max_by_key(|(_, s)| s.loaded_at)
+            .min_by_key(|(_, s)| s.loaded_at)
             .map(|(k, _)| k.clone());
         match oldest {
             Some(k) => {
@@ -72,6 +76,9 @@ pub struct ImageEntry {
     pub file_size: u64,
     /// Last modified timestamp (Unix epoch seconds).
     pub modified: u64,
+    /// Preserve the cache's 100 ns identity from directory enumeration.
+    #[serde(skip)]
+    pub modified_filetime: Option<i64>,
     /// Thumbnail data (JPEG encoded, base64).
     pub thumbnail: Option<String>,
 }

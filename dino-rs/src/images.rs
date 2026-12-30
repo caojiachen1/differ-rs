@@ -189,6 +189,38 @@ fn resize_rgb(resizer: &mut Resizer, w: u32, h: u32, pixels: &[u8], side: u32) -
 impl Dino {
     /// Decode encoded images and preserve input order. No feature caching.
     pub fn infer_images(&mut self, images: &[&[u8]]) -> Result<Vec<Vec<f32>>> {
+        if let [image] = images {
+            // No producer thread or channel for a single query. Return the decoder
+            // before propagating failures, just like the streaming worker pool.
+            let mut decoder = Decoder {
+                gpu: self.decoders.first_mut().and_then(Option::take),
+                module: Some(self.module.clone()),
+                ..Default::default()
+            };
+            let decoded = decoder.resize(image, self.side as u32);
+            if let Some(slot) = self.decoders.first_mut() {
+                *slot = decoder.gpu;
+            }
+            let pixels = decoded.context("image 1/1")?;
+            match pixels {
+                Pixels::Host(rgb) => return Ok(vec![self.infer(&rgb)?]),
+                Pixels::Device(rgb) => {
+                    let copy = self
+                        .stream
+                        .memcpy_dtod(&rgb, &mut self.input.slice_mut(..rgb.len()));
+                    let result = copy
+                        .map_err(Into::into)
+                        .and_then(|_| self.infer_loaded(1, true));
+                    if result.is_err() {
+                        self.stream.synchronize()?;
+                    }
+                    if let Some(Some(jpeg)) = self.decoders.first() {
+                        jpeg.outputs.give_back(rgb);
+                    }
+                    return Ok(vec![result?]);
+                }
+            }
+        }
         let mut rows = vec![Vec::new(); images.len()];
         self.stream_images(
             images.len(),
@@ -389,7 +421,8 @@ impl Dino {
                 self.stream
                     .memcpy_htod(packed.as_slice(), &mut self.input)?;
             }
-            self.infer_loaded(pending.len())
+            // Keep the original batch graph for scan tails, even one-row tails.
+            self.infer_loaded(pending.len(), false)
         })();
         // Even on a failed submission, retain source allocations until copies finish.
         if upload.is_err() {

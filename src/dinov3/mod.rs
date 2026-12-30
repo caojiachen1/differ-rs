@@ -29,6 +29,11 @@ pub trait InferenceBackend: Send + Sync {
     /// Extract feature vector from raw image bytes.
     fn extract_features(&self, image_data: &[u8]) -> anyhow::Result<Vec<f32>>;
 
+    /// Optional resident matrix for repeated exact single-image searches.
+    fn search_index(&self, _rows: &[&[f32]]) -> anyhow::Result<Option<dino_rs::SearchIndex>> {
+        Ok(None)
+    }
+
     /// Extract features from multiple images.
     ///
     /// Default implementation processes images sequentially.

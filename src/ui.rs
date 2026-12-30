@@ -271,7 +271,7 @@ impl Differ {
         height: f32,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let photo = self.photo(pos).unwrap().clone();
+        let photo = self.photo(pos).unwrap();
         let selected = self.source.as_ref().is_some_and(|p| p.path == photo.path);
         let thumb = self.photos.get(&photo.path, false);
         let failed = self.photos.failed(&photo.path);
@@ -301,7 +301,7 @@ impl Differ {
                     s.view(pos, cx)
                 } else if pos.0 == Panel::Library
                     && !s.blocked()
-                    && s.source.as_ref().map(|p| &p.path) != s.photo(pos).map(|p| &p.path)
+                    && s.source.as_ref().map(|p| &p.path) != s.photo(pos).as_ref().map(|p| &p.path)
                 {
                     s.select(pos, false, cx);
                 }
@@ -381,7 +381,7 @@ impl Differ {
                     })
                     .collect::<Vec<_>>();
                 for i in end..(end + cols * 2).min(n) {
-                    if let Some(path) = s.photo(Position(panel, i)).map(|p| p.path.clone()) {
+                    if let Some(path) = s.photo(Position(panel, i)).map(|p| p.path) {
                         s.photos.get(&path, true);
                     }
                 }
@@ -1136,7 +1136,7 @@ impl Differ {
             )
     }
     fn viewer(&mut self, pos: Position, cx: &mut Context<Self>) -> AnyElement {
-        let Some(photo) = self.photo(pos).cloned() else {
+        let Some(photo) = self.photo(pos) else {
             return div().into_any_element();
         };
         let n = self.count(pos.0);

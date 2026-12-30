@@ -6,8 +6,8 @@
 //! pipelined `batch_extract`), while GPU inference stays serialized.
 //!
 //! Cache resolution reads the whole per-folder cache DB in one table scan and
-//! validates file identities in parallel, so a fully-cached folder loads in
-//! well under a second. `compare` additionally runs its pairwise best-match
+//! decodes features in parallel and validates them against scan metadata.
+//! `compare` additionally runs its pairwise best-match
 //! step through blocked GEMM kernels (the `gemm` crate): plain Rust float-sum
 //! loops don't auto-vectorize without fast-math, which made large-folder
 //! compares orders of magnitude slower. Cache-only entry points
@@ -140,7 +140,7 @@ pub enum CacheOnlyOutcome<T> {
 /// Load a folder's features from its cache without any model or backend.
 ///
 /// Scans the folder, streams the whole cache table in one query, then
-/// validates every file's identity (size + mtime) in parallel. Emits
+/// validates every file's identity (size + mtime) from the scan. Emits
 /// progress for the resolution phase.
 pub fn load_folder_features_cache_only(
     folder_path: &str,
@@ -170,41 +170,37 @@ fn cached_features_if_valid(
         .then(|| cached.features.clone())
 }
 
-/// Split scanned entries into (hits with features, misses, hit count) using a
-/// preloaded cache map; file identities are re-checked in parallel. rayon's
-/// collect preserves input order, keeping the result deterministic.
+/// Directory enumeration already collected full precision metadata. Avoid one
+/// filesystem round trip and one feature-vector allocation per cached hit.
 fn split_entries_by_cache(
     entries: Vec<ImageEntry>,
-    map: &std::collections::HashMap<String, cache_service::CachedFeature>,
+    map: &mut std::collections::HashMap<String, cache_service::CachedFeature>,
     cancel: &Cancellation,
 ) -> (Vec<(ImageEntry, Vec<f32>)>, Vec<ImageEntry>, usize) {
     if map.is_empty() { return (Vec::new(), entries, 0); }
-    let resolved: Vec<Option<Vec<f32>>> = entries
-        .par_iter()
-        .map(|entry| {
-            if cancel.requested() { return None; }
-            cached_features_if_valid(map, &entry.path)
-        })
-        .collect();
-
     let mut items = Vec::with_capacity(entries.len());
     let mut misses = Vec::new();
-    let mut cache_hits = 0usize;
-    for (entry, features) in entries.into_iter().zip(resolved) {
-        match features {
-            Some(f) => {
-                cache_hits += 1;
-                items.push((entry, f));
-            }
-            None => misses.push(entry),
+    for entry in entries {
+        if cancel.requested() { break; }
+        let cached = map.remove(&entry.path).filter(|row| {
+            let identity = entry.modified_filetime
+                .map(|time| (entry.file_size as i64, time))
+                .or_else(|| cache_service::file_identity(&entry.path).ok());
+            identity == Some((row.file_size, row.last_modified))
+        });
+        if let Some(row) = cached {
+            items.push((entry, row.features));
+        } else {
+            misses.push(entry);
         }
     }
-    (items, misses, cache_hits)
+    let hits = items.len();
+    (items, misses, hits)
 }
 
 /// Resolve a scanned folder's images against its cache (no backend needed).
 ///
-/// One table scan + parallel stat of every file replaces the old serial
+/// One table scan + metadata from enumeration replaces the old serial
 /// per-image stat + SQLite point-query loop.
 fn resolve_cache_only(
     folder_path: &str,
@@ -236,13 +232,13 @@ fn resolve_cache_only(
     ));
 
     // On first use the writer can create the schema while decoders run.
-    let map = if matches!(std::path::Path::new(folder_path).join(cache_service::CACHE_DB_NAME).try_exists(), Ok(false)) {
+    let mut map = if matches!(std::path::Path::new(folder_path).join(cache_service::CACHE_DB_NAME).try_exists(), Ok(false)) {
         Default::default()
     } else {
         let conn = cache_service::open_cache(folder_path)?;
         cache_service::load_all_cancellable(&conn, expected_len, cancel)?
     };
-    let (mut items, misses, cache_hits) = split_entries_by_cache(entries, &map, cancel);
+    let (mut items, misses, cache_hits) = split_entries_by_cache(entries, &mut map, cancel);
     cancel.check()?;
 
     on_progress(progress(
@@ -302,7 +298,7 @@ fn streaming_schedule_preserves_all_indices() {
     for count in [0, 1, 7, 48, 503, 505, 2047, 2048, 2049, 4119, 14241] {
         let inputs: Vec<_> = (0..count).map(|i| ImageEntry {
             file_size: ((i * 17) % 103) as u64, path: String::new(), file_name: String::new(),
-            modified: 0, thumbnail: None,
+            modified: 0, modified_filetime: None, thumbnail: None,
         }).collect();
         let mut order = extraction_order(&inputs, Some(48));
         order.sort_unstable();
@@ -315,7 +311,7 @@ fn streaming_schedule_preserves_all_indices() {
 fn streaming_schedule_spreads_an_expensive_prefix_across_the_folder() {
     let inputs: Vec<_> = (0..12288).map(|i| ImageEntry {
         file_size: if i < 2048 { 1_000_000 } else { 1000 },
-        path: String::new(), file_name: String::new(), modified: 0, thumbnail: None,
+        path: String::new(), file_name: String::new(), modified: 0, modified_filetime: None, thumbnail: None,
     }).collect();
     let order = extraction_order(&inputs, Some(48));
     for window in order.chunks(2048) {
@@ -649,15 +645,10 @@ pub fn extract_features_for_folder(
         .map(|(results, _, _)| results)
 }
 
-/// Extract one image and persist it into the given folder's cache.
-///
-/// The search flow stores the query image's features in the *search root*
-/// cache (recursive scans key every nested path there), so a repeated search
-/// with the same source hits the cache instead of re-running the GPU.
-fn extract_and_store_single(
+/// Extract a normalized query without changing the target library.
+pub fn extract_query(
     backend: &dyn InferenceBackend,
     image_path: &str,
-    conn: &rusqlite::Connection,
 ) -> Result<Vec<f32>, String> {
     let bytes = image_service::load_image_bytes(image_path)?;
     let extracted = backend
@@ -665,7 +656,6 @@ fn extract_and_store_single(
         .map_err(|e| format!("Failed to extract source features: {}", e))?;
     let mut features = apply_feature_mode(extracted, backend.model_info().config.hidden_size);
     l2_normalize(&mut features);
-    let _ = cache_service::store_features(conn, image_path, &features);
     Ok(features)
 }
 
@@ -873,7 +863,22 @@ pub fn search_cancellable(
     cancel: &Cancellation,
     on_progress: impl FnMut(ProgressInfo),
 ) -> Result<(Vec<SimilarityResult>, Option<crate::state::FolderSnapshot>), String> {
-    match search_similar_impl(FeatureSource::Model(backend), source_path, folder_path, recursive, threshold, cancel, on_progress)
+    search_resolved(backend, (source_path, None), folder_path, recursive, threshold, cancel, on_progress)
+        .map(|(ranked, snapshot)| (ranked.materialize(), snapshot))
+}
+
+/// A cross-library caller can supply an already resolved source vector. Never
+/// store a foreign query in the target or invalidate its cached matrix.
+pub fn search_resolved(
+    backend: &dyn InferenceBackend,
+    query: (&str, Option<&[f32]>),
+    folder_path: &str,
+    recursive: bool,
+    threshold: f32,
+    cancel: &Cancellation,
+    on_progress: impl FnMut(ProgressInfo),
+) -> Result<(Ranked, Option<crate::state::FolderSnapshot>), String> {
+    match search_similar_impl(FeatureSource::Model(backend), query, folder_path, recursive, threshold, cancel, on_progress)
     {
         Ok((CacheOnlyOutcome::Ready(results), snapshot)) => Ok((results, snapshot)),
         Ok((CacheOnlyOutcome::NeedsModel { .. }, _)) => {
@@ -894,8 +899,11 @@ pub fn search_similar_cache_only(
     threshold: f32,
     on_progress: impl FnMut(ProgressInfo),
 ) -> Result<CacheOnlyOutcome<Vec<SimilarityResult>>, String> {
-    search_similar_impl(FeatureSource::CacheOnly(expected_len), source_path, folder_path, true, threshold, &Cancellation::default(), on_progress)
-        .map(|(outcome, _)| outcome)
+    search_similar_impl(FeatureSource::CacheOnly(expected_len), (source_path, None), folder_path, true, threshold, &Cancellation::default(), on_progress)
+        .map(|(outcome, _)| match outcome {
+            CacheOnlyOutcome::Ready(rows) => CacheOnlyOutcome::Ready(rows.materialize()),
+            CacheOnlyOutcome::NeedsModel { misses } => CacheOnlyOutcome::NeedsModel { misses },
+        })
 }
 
 /// Build a snapshot from resolved folder items, capturing the cache-db
@@ -907,12 +915,16 @@ pub fn build_folder_snapshot(
 ) -> crate::state::FolderSnapshot {
     let (db_modified, db_len) = cache_service::cache_db_identity(folder_path)
         .unwrap_or((std::time::SystemTime::UNIX_EPOCH, 0));
+    let (entries, features): (Vec<_>, Vec<_>) = items.into_iter().unzip();
     crate::state::FolderSnapshot {
         db_modified,
         db_len,
         expected_len,
         loaded_at: std::time::Instant::now(),
-        items,
+        positions: entries.iter().enumerate().map(|(i, e)| (e.path.clone().into(), i)).collect(),
+        gpu: Default::default(),
+        entries: std::sync::Arc::new(entries),
+        features,
     }
 }
 
@@ -927,30 +939,46 @@ pub fn search_snapshot(
     source_path: &str,
     threshold: f32,
 ) -> Option<Vec<SimilarityResult>> {
-    // The native desktop passes the exact scanned path. Avoid parsing path
-    // components on every candidate, keeping a separator-tolerant fallback.
-    let source_idx = snapshot.items.iter().position(|(e, _)| e.path == source_path)
-        .or_else(|| snapshot.items.iter().position(|(entry, _)| {
-            std::path::Path::new(&entry.path) == std::path::Path::new(source_path)
-        }))?;
-    let (source_entry, source_features) = &snapshot.items[source_idx];
-
-    // The query file must be unchanged since the snapshot was built
-    let meta = std::fs::metadata(source_path).ok()?;
-    if meta.len() != source_entry.file_size {
-        return None;
-    }
-    let modified = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    if modified != source_entry.modified {
-        return None;
-    }
-
+    let (source_idx, source_features) = snapshot_query(snapshot, source_path)?;
     Some(rank_snapshot(snapshot, source_features, Some(source_idx), threshold))
+}
+
+pub fn snapshot_query<'a>(
+    snapshot: &'a crate::state::FolderSnapshot,
+    source_path: &str,
+) -> Option<(usize, &'a [f32])> {
+    let &idx = snapshot.positions.get(std::path::Path::new(source_path))?;
+    let entry = &snapshot.entries[idx];
+    let features = &snapshot.features[idx];
+    let (size, time) = cache_service::file_identity(source_path).ok()?;
+    (entry.file_size as i64 == size && entry.modified_filetime == Some(time))
+        .then_some((idx, features))
+}
+
+/// Upload a bounded FP32 matrix once per snapshot. Small folders and failed
+/// allocations keep the exact CPU path.
+pub fn prepare_search(snapshot: &mut crate::state::FolderSnapshot, backend: &dyn InferenceBackend) {
+    let n = snapshot.features.len();
+    if snapshot.expected_len != 384 || !(512..=(256 << 20) / (385 * 4)).contains(&n) {
+        return;
+    }
+    let rows = snapshot.features.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    match backend.search_index(&rows) {
+        Ok(index) => snapshot.gpu = std::sync::Mutex::new(index),
+        Err(err) => log::warn!("Using CPU search: {err}"),
+    }
+}
+
+fn gpu_scores(snapshot: &crate::state::FolderSnapshot, query: &[f32]) -> Option<Vec<f32>> {
+    let mut gpu = snapshot.gpu.lock().ok()?;
+    match gpu.as_mut()?.score(query) {
+        Ok(scores) => Some(scores),
+        Err(err) => {
+            log::warn!("Switching to CPU search: {err}");
+            *gpu = None;
+            None
+        }
+    }
 }
 
 /// Rank an already normalized query, optionally excluding its own row.
@@ -960,21 +988,85 @@ pub fn rank_snapshot(
     exclude: Option<usize>,
     threshold: f32,
 ) -> Vec<SimilarityResult> {
-    let mut results: Vec<SimilarityResult> = snapshot.items.par_iter().enumerate()
-        .filter_map(|(index, (entry, features))| {
-            if Some(index) == exclude || features.len() != source_features.len() {
-                return None;
-            }
-            let similarity = cosine_similarity(source_features, features);
-            (similarity >= threshold).then(|| SimilarityResult {
+    rank_indices(snapshot, source_features, exclude, threshold).materialize()
+}
+
+/// Keep only the ordering and a shared reference to the catalog. The desktop
+/// needs paths and names for visible results only, even at low thresholds.
+pub struct Ranked {
+    pub entries: std::sync::Arc<Vec<ImageEntry>>,
+    pub hits: Vec<(usize, f32)>,
+}
+
+impl Ranked {
+    fn materialize(self) -> Vec<SimilarityResult> {
+        self.hits.into_iter().map(|(index, similarity)| {
+            let entry = &self.entries[index];
+            SimilarityResult {
                 path: entry.path.clone(),
                 file_name: entry.file_name.clone(),
                 similarity,
                 thumbnail: None,
-            })
-        }).collect();
-    results.sort_by(|a, b| b.similarity.total_cmp(&a.similarity));
-    results
+            }
+        }).collect()
+    }
+}
+
+pub fn rank_indices(
+    snapshot: &crate::state::FolderSnapshot,
+    source_features: &[f32],
+    exclude: Option<usize>,
+    threshold: f32,
+) -> Ranked {
+    let mut matches: Vec<(usize, f32)> = if let Some(scores) = gpu_scores(snapshot, source_features) {
+        scores.into_iter().enumerate()
+            .filter(|(i, score)| Some(*i) != exclude && *score >= threshold)
+            .collect()
+    } else {
+        snapshot.features.par_iter().enumerate()
+            .filter_map(|(index, features)| {
+                if Some(index) == exclude || features.len() != source_features.len() {
+                    return None;
+                }
+                let score = cosine_similarity(source_features, features);
+                (score >= threshold).then_some((index, score))
+            }).collect()
+    };
+    sort_matches(&mut matches);
+    Ranked { entries: snapshot.entries.clone(), hits: matches }
+}
+
+// All positive FP32 scores in [0.5, 2) share their high byte. For dense
+// results, three stable counting passes avoid O(n log n) comparisons while
+// preserving every bit of the score and the original order of ties.
+fn sort_matches(hits: &mut Vec<(usize, f32)>) {
+    if hits.len() < 2048 || !hits.iter().all(|&(_, x)| (0.5..2.).contains(&x)) {
+        hits.sort_by(|a, b| b.1.total_cmp(&a.1));
+        return;
+    }
+    let mut counts = [[0usize; 256]; 3];
+    for &(_, x) in hits.iter() {
+        let [a, b, c, _] = x.to_le_bytes();
+        counts[0][a as usize] += 1;
+        counts[1][b as usize] += 1;
+        counts[2][c as usize] += 1;
+    }
+    let mut scratch = vec![(0, 0.); hits.len()];
+    for (pass, offsets) in counts.iter_mut().enumerate() {
+        if offsets.contains(&hits.len()) { continue; }
+        let mut start = 0;
+        for offset in offsets.iter_mut().rev() {
+            let count = *offset;
+            *offset = start;
+            start += count;
+        }
+        for &hit in hits.iter() {
+            let pos = &mut offsets[hit.1.to_le_bytes()[pass] as usize];
+            scratch[*pos] = hit;
+            *pos += 1;
+        }
+        std::mem::swap(hits, &mut scratch);
+    }
 }
 
 enum FeatureSource<'a> {
@@ -993,21 +1085,27 @@ impl<'a> FeatureSource<'a> {
 
 fn search_similar_impl(
     features: FeatureSource<'_>,
-    source_path: &str,
+    (source_path, supplied): (&str, Option<&[f32]>),
     folder_path: &str,
     recursive: bool,
     threshold: f32,
     cancel: &Cancellation,
     mut on_progress: impl FnMut(ProgressInfo),
-) -> Result<(CacheOnlyOutcome<Vec<SimilarityResult>>, Option<crate::state::FolderSnapshot>), String> {
+) -> Result<(CacheOnlyOutcome<Ranked>, Option<crate::state::FolderSnapshot>), String> {
     let (backend, expected_len) = features.resolve();
 
     // Scan the folder once and load its cache; the same map also answers the
     // query image (recursive scans key every nested path in the root cache).
-    let entries = image_service::scan_cancellable(folder_path, recursive, cancel, |_| {})?;
+    let (entries, cache) = rayon::join(
+        || image_service::scan_cancellable(folder_path, recursive, cancel, |_| {}),
+        || {
+            let conn = cache_service::open_cache(folder_path)?;
+            cache_service::load_all_cancellable(&conn, expected_len, cancel)
+        },
+    );
+    let entries = entries?;
     let total = entries.len();
-    let conn = cache_service::open_cache(folder_path)?;
-    let map = cache_service::load_all_cancellable(&conn, expected_len, cancel)?;
+    let mut map = cache?;
 
     on_progress(ProgressInfo {
         total,
@@ -1018,7 +1116,7 @@ fn search_similar_impl(
         elapsed_secs: 0.0,
         message: format!("Loading DINOv3 features: 0/{} images", total),
     });
-    let (mut folder_items, folder_misses, cache_hits) = split_entries_by_cache(entries, &map, cancel);
+    let (mut folder_items, folder_misses, cache_hits) = split_entries_by_cache(entries, &mut map, cancel);
     cancel.check()?;
     on_progress(ProgressInfo {
         total,
@@ -1036,33 +1134,29 @@ fn search_similar_impl(
     });
 
     cancel.check()?;
-    // Query image: match it among the scanned entries first — WalkDir keys
-    // the cache with its own separator style, so a Path-component comparison
-    // is the only string-form-agnostic lookup. Fall back to the raw map
-    // (covers a source stored under this exact string before), then to
-    // extraction with the backend.
-    let source_entry_idx = folder_items
-        .iter()
-        .position(|(entry, _)| std::path::Path::new(&entry.path) == std::path::Path::new(source_path));
-
-    let (source_features, source_was_hit) = if let Some(idx) = source_entry_idx {
-        (folder_items[idx].1.clone(), true)
-    } else if let Some(f) = cached_features_if_valid(&map, source_path) {
-        (f, true)
+    let source = std::path::Path::new(source_path);
+    let in_folder = |entry: &ImageEntry| entry.path == source_path || std::path::Path::new(&entry.path) == source;
+    let contained = supplied.is_none() && (folder_items.iter().any(|(e,_)| in_folder(e))
+        || folder_misses.iter().any(in_folder));
+    let external = if contained {
+        None
+    } else if let Some(query) = supplied {
+        Some(query.to_vec())
+    } else if let Some(query) = cached_features_if_valid(&map, source_path) {
+        Some(query)
     } else {
         let Some(b) = backend else {
-            return Ok((CacheOnlyOutcome::NeedsModel {
-                misses: folder_misses.len() + 1,
-            }, None));
+            return Ok((CacheOnlyOutcome::NeedsModel { misses: folder_misses.len() + 1 }, None));
         };
-        (extract_and_store_single(b, source_path, &conn)?, false)
+        let query = extract_query(b, source_path)?;
+        // Preserve the standalone API's cache-only follow-up behavior.
+        if let Ok(conn) = cache_service::open_cache(folder_path) {
+            let _ = cache_service::store_features(&conn, source_path, &query);
+        }
+        Some(query)
     };
-    // Close the WAL connection before recording the snapshot identity.
-    // Its final checkpoint may change the main DB timestamp and size.
-    drop(conn);
     drop(map);
-    let total_misses = folder_misses.len() + usize::from(!source_was_hit);
-
+    let total_misses = folder_misses.len();
     if !folder_misses.is_empty() {
         let Some(b) = backend else {
             return Ok((CacheOnlyOutcome::NeedsModel { misses: total_misses }, None));
@@ -1079,38 +1173,16 @@ fn search_similar_impl(
         folder_items.extend(extracted);
     }
 
-    let mut results: Vec<SimilarityResult> = folder_items
-        .iter()
-        .take_while(|_| !cancel.requested())
-        .filter(|(entry, _)| {
-            std::path::Path::new(&entry.path) != std::path::Path::new(source_path)
-        })
-        .filter_map(|(entry, features)| {
-            if features.len() != source_features.len() {
-                log::warn!(
-                    "Skipping {}: cached feature length {} != source {}",
-                    entry.path, features.len(), source_features.len()
-                );
-                return None;
-            }
-            let similarity = cosine_similarity(&source_features, features);
-            (similarity >= threshold).then(|| SimilarityResult {
-                path: entry.path.clone(),
-                file_name: entry.file_name.clone(),
-                similarity,
-                thumbnail: entry.thumbnail.clone(),
-            })
-        })
-        .collect();
-
-    results.sort_by(|a, b| b.similarity.partial_cmp(&a.similarity).unwrap_or(std::cmp::Ordering::Equal));
-    // Thumbnails are fetched lazily by the UI, not blocking the result set
-
     cancel.check()?;
-    // Snapshot the resolved state for instant repeat searches. Built after
-    // extraction writes drained (the writer thread joins before returning),
-    // so the db identity captured now matches the in-memory items.
-    let snapshot = build_folder_snapshot(folder_path, expected_len, folder_items);
+    let mut snapshot = build_folder_snapshot(folder_path, expected_len, folder_items);
+    if let Some(b) = backend {
+        prepare_search(&mut snapshot, b);
+    }
+    let idx = snapshot.positions.get(source).copied();
+    let query = idx.map(|i| snapshot.features[i].as_slice())
+        .or(external.as_deref()).ok_or("Failed to extract source features")?;
+    let results = rank_indices(&snapshot, query, idx, threshold);
+    cancel.check()?;
     Ok((CacheOnlyOutcome::Ready(results), Some(snapshot)))
 }
 
@@ -1246,6 +1318,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dense_and_sparse_results_match_stable_order() {
+        for n in [1, 2047, 2048, 50001] {
+            let mut hits: Vec<_> = (0..n).map(|i| {
+                let score = match i % 5 {
+                    0 => 0.5,
+                    1 => 1.,
+                    2 => 1.0000001,
+                    _ => f32::from_bits(0x3f000000 | (i as u32).wrapping_mul(1879) & 0x7fffff),
+                };
+                (i, score)
+            }).collect();
+            let mut expected = hits.clone();
+            expected.sort_by(|a, b| b.1.total_cmp(&a.1));
+            sort_matches(&mut hits);
+            assert_eq!(hits, expected);
+        }
+    }
+
+    #[test]
+    fn same_size_replacement_invalidates_snapshot_and_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().to_str().unwrap();
+        let path = tmp.path().join("source.jpg");
+        let source = path.to_str().unwrap();
+        let file = std::fs::File::create(&path).unwrap();
+        let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        file.set_modified(stamp).unwrap();
+        drop(file);
+        let conn = cache_service::open_cache(folder).unwrap();
+        cache_service::store_features(&conn, source, &[1., 0.]).unwrap();
+        drop(conn);
+        let read = || load_folder_features_cache_only(folder, true, 2, |_| {}).unwrap();
+        let first = read();
+        assert_eq!(first.cache_hits, 1);
+        let snapshot = build_folder_snapshot(folder, 2, first.items);
+        assert!(snapshot_query(&snapshot, source).is_some());
+        std::fs::File::create(&path).unwrap()
+            .set_modified(stamp + std::time::Duration::from_millis(50)).unwrap();
+        assert!(snapshot_query(&snapshot, source).is_none());
+        assert_eq!(read().misses.len(), 1);
+    }
+
+    #[test]
     fn test_cosine_similarity_calculation() {
         let a = vec![1.0f32, 0.0, 0.0];
         let b = vec![1.0f32, 0.0, 0.0];
@@ -1338,6 +1453,7 @@ mod tests {
                     file_name: name.to_string(),
                     file_size: meta.len(),
                     modified,
+                    modified_filetime: Some(cache_service::to_filetime(meta.modified().unwrap())),
                     thumbnail: None,
                 },
                 path.to_string_lossy().to_string(),
@@ -1357,17 +1473,12 @@ mod tests {
         let dup_features = norm(vec![0.99, 0.1, 0.0]);
         let far_features = norm(vec![0.0, 0.9, 0.1]);
 
-        let snapshot = crate::state::FolderSnapshot {
-            db_modified: std::time::SystemTime::UNIX_EPOCH,
-            db_len: 0,
-            expected_len: 3,
-            loaded_at: std::time::Instant::now(),
-            items: vec![
+        let snapshot = build_folder_snapshot(tmp.path().to_str().unwrap(), 3, vec![
                 (source_entry.clone(), source_features.clone()),
                 (dup_entry, dup_features),
                 (far_entry, far_features),
             ],
-        };
+        );
 
         // Source excluded, near-duplicate ranked first at 0.9 threshold,
         // far vector filtered out

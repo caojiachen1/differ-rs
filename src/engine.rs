@@ -41,12 +41,54 @@ pub enum Output {
         fresh: usize,
         skipped: usize,
     },
-    Results(Vec<Photo>, bool),
+    Results(Matches, bool),
+}
+
+#[derive(Default)]
+pub enum Matches {
+    #[default]
+    Empty,
+    Ranked(sim::Ranked),
+    Compared(Vec<Photo>),
+}
+
+impl Matches {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Ranked(r) => r.hits.len(),
+            Self::Compared(rows) => rows.len(),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn clear(&mut self) {
+        *self = Self::Empty;
+    }
+    pub fn get(&self, i: usize) -> Option<Photo> {
+        match self {
+            Self::Empty => None,
+            Self::Compared(rows) => rows.get(i).cloned(),
+            Self::Ranked(r) => {
+                let &(index, score) = r.hits.get(i)?;
+                let entry = &r.entries[index];
+                Some(Photo {
+                    path: entry.path.as_str().into(),
+                    name: entry.file_name.clone().into(),
+                    score: Some(score),
+                })
+            }
+        }
+    }
+    pub fn iter(&self) -> impl Iterator<Item = Photo> + '_ {
+        (0..self.len()).filter_map(|i| self.get(i))
+    }
 }
 
 impl Output {
     // Convert paths to shared storage on the worker even for very large result sets.
-    fn results(results: Vec<SimilarityResult>, hot: bool) -> Self {
+    fn compared(results: Vec<SimilarityResult>) -> Self {
         let photos = results
             .into_iter()
             .map(|r| Photo {
@@ -55,7 +97,7 @@ impl Output {
                 score: Some(r.similarity),
             })
             .collect();
-        Self::Results(photos, hot)
+        Self::Results(Matches::Compared(photos), false)
     }
 }
 
@@ -65,12 +107,52 @@ pub enum Event {
 }
 
 #[derive(Default)]
+struct Queries(HashMap<String, ((i64, i64), Vec<f32>)>);
+
+impl Queries {
+    fn resolve(
+        &mut self,
+        source: &str,
+        library: &str,
+        snapshot: Option<&FolderSnapshot>,
+        backend: &dyn InferenceBackend,
+        dim: usize,
+    ) -> Result<Vec<f32>, String> {
+        if let Some((_, v)) = snapshot.and_then(|s| sim::snapshot_query(s, source)) {
+            return Ok(v.to_vec());
+        }
+        let id = cache::file_identity(source)?;
+        if let Some((_, v)) = self.0.get(source).filter(|(old, _)| *old == id) {
+            return Ok(v.clone());
+        }
+        let cached = cache::cache_db_identity(library)
+            .and_then(|_| cache::open_cache(library).ok())
+            .and_then(|conn| cache::get_features(&conn, source, dim).ok().flatten());
+        let vector = match cached {
+            Some(v) => v,
+            None => sim::extract_query(backend, source)?,
+        };
+        // Bound one-off query descriptors independently of folder snapshots.
+        if self.0.len() >= 256 {
+            self.0.clear();
+        }
+        self.0.insert(source.to_owned(), (id, vector.clone()));
+        Ok(vector)
+    }
+}
+
+#[derive(Default)]
 struct Engine {
     model: Option<Box<dyn InferenceBackend>>,
     snapshots: HashMap<String, FolderSnapshot>,
+    queries: Queries,
 }
 
 impl Engine {
+    fn invalidate(&mut self) {
+        self.snapshots.clear();
+        self.queries = Queries::default();
+    }
     fn load(
         &mut self,
         kind: &'static str,
@@ -82,7 +164,7 @@ impl Engine {
             result => result?,
         };
         self.model = Some(create_backend(kind, &resolved)?);
-        self.snapshots.clear();
+        self.invalidate();
         Ok(Output::Model(kind))
     }
 
@@ -95,7 +177,7 @@ impl Engine {
             Job::Load(kind, path) => return self.load(kind, path.as_deref(), true),
 
             Job::ApplyCache(mode) => {
-                self.snapshots.clear();
+                self.invalidate();
                 let before = cache::get_cache_stats(folder)?.cache_size_bytes;
                 cache::apply_precision(folder, *mode)?;
                 let stats = cache::get_cache_stats(folder)?;
@@ -123,7 +205,7 @@ impl Engine {
                 return Ok(Output::Done(msg));
             }
             Job::CompactCache => {
-                self.snapshots.clear();
+                self.invalidate();
                 let removed = cache::prune_missing(folder, None)?;
                 return Ok(Output::Done(format!(
                     "已清理 {removed} 条失效记录并压实缓存"
@@ -131,7 +213,7 @@ impl Engine {
             }
             Job::Clear => {
                 cache::clear_cache(folder)?;
-                self.snapshots.clear();
+                self.invalidate();
                 return Ok(Output::Done("当前文件夹的特征缓存已清除".into()));
             }
             _ => {}
@@ -156,7 +238,8 @@ impl Engine {
                     }
                 }
                 cancel.check()?;
-                let snapshot = sim::build_folder_snapshot(folder, dim, items);
+                let mut snapshot = sim::build_folder_snapshot(folder, dim, items);
+                sim::prepare_search(&mut snapshot, backend);
                 store_snapshot(&mut self.snapshots, key, snapshot);
                 Ok(Output::Indexed {
                     hits,
@@ -165,31 +248,42 @@ impl Engine {
                 })
             }
             Job::Search(source) => {
-                if let Some(snapshot) = self.snapshots.get(&key)
-                    && snapshot.is_valid(folder, dim)
+                let snapshot = self.snapshots.get(&key).filter(|s| s.is_valid(folder, dim));
+                if let Some(s) = snapshot
+                    && let Some((idx, vector)) = sim::snapshot_query(s, source)
                 {
-                    if let Some(results) = sim::search_snapshot(snapshot, source, req.threshold) {
-                        return Ok(Output::results(results, true));
+                    let results = sim::rank_indices(s, vector, Some(idx), req.threshold);
+                    cancel.check()?;
+                    return Ok(Output::Results(Matches::Ranked(results), true));
+                }
+                // A new external image needs only one forward pass. Never rescan
+                // the target or write the source path into a foreign library.
+                let mut query = None;
+                if req.library != *folder && !std::path::Path::new(source).starts_with(folder) {
+                    let source_key = format!("{}|{}", req.recursive, req.library);
+                    let source_snapshot = self
+                        .snapshots
+                        .get(&source_key)
+                        .filter(|s| s.is_valid(&req.library, dim));
+                    let vector = self.queries.resolve(
+                        source,
+                        &req.library,
+                        source_snapshot,
+                        backend,
+                        dim,
+                    )?;
+                    cancel.check()?;
+                    if let Some(s) = snapshot {
+                        let results = sim::rank_indices(s, &vector, None, req.threshold);
+                        cancel.check()?;
+                        return Ok(Output::Results(Matches::Ranked(results), true));
                     }
-                    // A query from a different library will never appear in
-                    // this snapshot. Read its single validated feature instead
-                    // of scanning and deserializing the whole target again.
-                    if req.library != *folder
-                        && !std::path::Path::new(source).starts_with(folder)
-                        && cache::cache_db_identity(&req.library).is_some()
-                        && let Ok(conn) = cache::open_cache(&req.library)
-                        && let Ok(Some(query)) = cache::get_features(&conn, source, dim)
-                    {
-                        return Ok(Output::results(
-                            sim::rank_snapshot(snapshot, &query, None, req.threshold),
-                            true,
-                        ));
-                    }
+                    query = Some(vector);
                 }
                 self.snapshots.remove(&key);
-                let (results, snapshot) = sim::search_cancellable(
+                let (results, snapshot) = sim::search_resolved(
                     backend,
-                    source,
+                    (source, query.as_deref()),
                     folder,
                     req.recursive,
                     req.threshold,
@@ -200,7 +294,7 @@ impl Engine {
                 if let Some(snapshot) = snapshot {
                     store_snapshot(&mut self.snapshots, key, snapshot);
                 }
-                Ok(Output::results(results, false))
+                Ok(Output::Results(Matches::Ranked(results), false))
             }
             Job::Compare(target) => sim::compare_cancellable(
                 backend,
@@ -211,7 +305,7 @@ impl Engine {
                 cancel,
                 progress,
             )
-            .map(|r| Output::results(r, false)),
+            .map(Output::compared),
             _ => unreachable!(),
         }
     }
@@ -224,7 +318,7 @@ pub fn start() -> (mpsc::Sender<Request>, async_channel::Receiver<Event>) {
         let mut engine = Engine::default();
         for req in rx {
             if matches!(req.job, Job::Refresh) {
-                engine.snapshots.clear();
+                engine.invalidate();
                 continue;
             }
             let start = Instant::now();
@@ -232,7 +326,10 @@ pub fn start() -> (mpsc::Sender<Request>, async_channel::Receiver<Event>) {
                 let _ = out.try_send(Event::Progress(progress));
             });
             let elapsed = start.elapsed();
-            let stats = if req.folder.is_empty() || matches!(result, Ok(Output::Results(_, true))) {
+            let stats = if req.folder.is_empty()
+                || matches!(result, Ok(Output::Results(_, true)))
+                || (matches!(req.job, Job::Search(_)) && req.folder != req.library)
+            {
                 None
             } else {
                 cache::get_cache_stats(&req.folder).ok()

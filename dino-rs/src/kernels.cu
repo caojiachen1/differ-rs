@@ -2,6 +2,36 @@
 #include <cuda_fp16.h>
 #include <cuda_pipeline.h>
 constexpr int H = 384;
+
+extern "C" __global__ void search_transpose(const float *src, float *dst,
+                                            int n, int offset, int count) {
+    __shared__ float tile[32][33];
+    int x = threadIdx.x % 32, y = threadIdx.x / 32;
+    int col = blockIdx.x * 32, row = blockIdx.y * 32;
+    for (int j = y; j < 32; j += 8)
+        if (row + j < count)
+            tile[j][x] = src[(row + j) * H + col + x];
+    __syncthreads();
+    if (row + x < count)
+        for (int j = y; j < 32; j += 8)
+            dst[(col + j) * n + offset + row + x] = tile[x][j];
+}
+
+extern "C" __global__ void search_score(const float *__restrict__ columns,
+                                         const float *__restrict__ query,
+                                         float *scores, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float sum = 0;
+    #pragma unroll 32
+    for (int k = 0; k < H; ++k) {
+        // Preserve Rust's separate FP32 multiply and add even under fast math.
+        float product;
+        asm("mul.rn.f32 %0, %1, %2;" : "=f"(product) : "f"(columns[k*n+i]), "f"(query[k]));
+        asm("add.rn.f32 %0, %1, %2;" : "=f"(sum) : "f"(sum), "f"(product));
+    }
+    scores[i] = sum;
+}
 using U = unsigned;
 __device__ __forceinline__ U pair(float x, float y) {
     U u;

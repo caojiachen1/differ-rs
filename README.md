@@ -36,6 +36,20 @@ The app can read and update legacy `ImageFeatures` caches until you explicitly c
 
 Each row uses the smallest of raw bytes, bit packing and DEFLATE, with a CRC for corruption detection. The database shares the library path prefix and removes the duplicate path index during compaction. **清理并压实** removes cached entries for missing files with accessible parent directories and reclaims space. It skips paths outside the library and dot-prefixed entries. A completed recursive indexing run with no skipped files also checks compact caches for stale entries and reclaims large blocks of free space. Cache maintenance never modifies source images.
 
+## Single-image search
+
+After indexing or the first search, the desktop keeps a validated snapshot of the target folder. F5 refreshes the folder and discards snapshots after external edits. A new local query from a different folder can use the resident target directly. The desktop keeps up to 256 recent query descriptors in memory and checks source size and modification time before reuse. It uses a single-image CUDA graph for new queries. Its floating-point results may differ slightly from batch extraction near a threshold.
+
+Each eligible snapshot holds an additional FP32 matrix on the GPU, about 73.4 MiB for 50,000 images. The desktop keeps up to four snapshots. Folders below 512 rows or over a 256 MiB matrix and score budget per folder use CPU ranking, as do failed GPU allocations. Both paths score every candidate, preserve tied results in input order and apply the selected threshold. The UI resolves names and paths as cards become visible.
+
+Run the desktop worker benchmark on disposable synthetic data from the repository root.
+
+```powershell
+cargo run --release --locked -p differ --example query_bench -- 50000
+```
+
+The benchmark uses 256 generated 640×420 JPEG patterns with hard links in a temporary library and copies in a separate query folder. It times requests through the worker queue to the results event, excluding UI rendering. It checks exact-copy retrieval, source exclusion, descending scores, query invalidation and target cache counts. The indexed measurements reset the in-process snapshots while allowing OS file caching. Query counts are 5 after reset, 61 within the same library, 21 new cross-library images, 21 repeats and 41 with both libraries indexed. Initial indexing and model load are reported separately.
+
 ## Folder throughput and the status bar
 
 The desktop starts maximized with a grayscale theme and a #202020 canvas. During indexing, the progress rate counts only successfully extracted new rows. It is a smoothed recent sample. The final average divides the new row count by the entire indexing time, including scanning, cache lookup and write completion. Fully cached runs show the hit count without a throughput estimate.

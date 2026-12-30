@@ -17,6 +17,7 @@ type Buf = CudaSlice<f16>;
 
 pub struct Dino {
     graph: Option<CudaGraph>,
+    single: Option<CudaGraph>,
     decoders: Vec<Option<nvjpeg::Jpeg>>,
     module: Arc<CudaModule>,
     blas: CudaBlasLT,
@@ -94,6 +95,7 @@ impl Dino {
         let n = batch * ((side / 16).pow(2) + 5) * H;
         let mut engine = Self {
             graph: None,
+            single: None,
             decoders: Vec::new(),
             module,
             blas,
@@ -111,22 +113,32 @@ impl Dino {
             batch,
             side,
         };
-        engine.forward()?;
-        stream.synchronize()?;
-        stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-        let result = engine.forward();
-        let capture = stream.end_capture(sys::CUgraphInstantiate_flags(0));
-        result?;
-        engine.graph = Some(capture?.context("empty CUDA graph")?);
+        engine.graph = Some(engine.capture(batch)?);
         engine.replay(1)?;
+        // Single-image search shares the same weights and scratch buffers.
+        // Both graphs run serially on the same stream.
+        if batch > 1 {
+            engine.single = Some(engine.capture(1)?);
+        }
         engine.decoders = nvjpeg::warm_pool(&ctx, &engine.module, side);
         Ok(engine)
     }
 
-    fn forward(&mut self) -> Result<()> {
+    fn capture(&mut self, batch: usize) -> Result<CudaGraph> {
+        self.forward(batch)?;
+        self.stream.synchronize()?;
+        self.stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+        let result = self.forward(batch);
+        let capture = self.stream.end_capture(sys::CUgraphInstantiate_flags(0));
+        result?;
+        capture?.context("empty CUDA graph")
+    }
+
+    fn forward(&mut self, batch: usize) -> Result<()> {
         let stream = &self.stream;
         let w = &self.w;
-        let (batch, side) = (self.batch, self.side);
+        let side = self.side;
         let s = (side / 16).pow(2) + 5;
         let rows = s * batch;
         let patches = rows - 5 * batch;
@@ -244,11 +256,17 @@ impl Dino {
         );
         let n = rgb.len() / stride;
         self.stream.memcpy_htod(rgb, &mut self.input)?;
-        self.infer_loaded(n)
+        self.infer_loaded(n, n == 1)
     }
 
-    fn infer_loaded(&mut self, n: usize) -> Result<Vec<f32>> {
-        self.graph.as_ref().unwrap().launch()?;
+    fn infer_loaded(&mut self, n: usize, single_query: bool) -> Result<Vec<f32>> {
+        debug_assert!(!single_query || n == 1);
+        let graph = if single_query {
+            self.single.as_ref()
+        } else {
+            None
+        };
+        graph.or(self.graph.as_ref()).unwrap().launch()?;
         let mut out = vec![0.; n * H];
         self.stream
             .memcpy_dtoh(&self.output.slice(..n * H), &mut out)?;
@@ -261,6 +279,8 @@ mod fast_png;
 mod images;
 mod nvjpeg;
 mod profile;
+mod search;
+pub use search::SearchIndex;
 
 // SAFETY: cudarc graphs require serialized access. The graph is private,
 // all launches require &mut self, and each call binds the CUDA context on

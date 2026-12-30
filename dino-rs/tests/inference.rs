@@ -63,3 +63,57 @@ fn order_tail_decode_and_recovery() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires ViT-S/16 weights and an SM80+ GPU"]
+fn single_query_and_exact_search() -> Result<()> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../models/dinov3_vits16.bin");
+    let mut model = Dino::load(&path, 256, 24)?;
+    assert!(model.infer_images(&[b"invalid"]).is_err());
+    for format in [ImageFormat::Jpeg, ImageFormat::Png] {
+        let pic = RgbImage::from_fn(640, 420, |x, y| Rgb([x as u8, y as u8, (x ^ y) as u8]));
+        let mut encoded = Cursor::new(Vec::new());
+        pic.write_to(&mut encoded, format)?;
+        let data = encoded.get_ref().as_slice();
+        let one = model.infer_images(&[data])?.pop().unwrap();
+        let batch = model.infer_images(&[data; 24])?;
+        let dot = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b)
+                .map(|(&x, &y)| x as f64 * y as f64)
+                .sum::<f64>()
+        };
+        let cos = dot(&one, &batch[0]) / (dot(&one, &one) * dot(&batch[0], &batch[0])).sqrt();
+        eprintln!("single vs batch {format:?} cosine={cos:.10}");
+        assert!(cos > 0.99999);
+    }
+
+    // Cross both a staging boundary and a partial tile. The CPU reference
+    // deliberately includes cancellation, repeated scores and tiny values.
+    let mut seed = 12345u32;
+    let mut rows: Vec<Vec<f32>> = (0..4129)
+        .map(|_| {
+            (0..384)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed as i32) as f32 / 4.0e10
+                })
+                .collect()
+        })
+        .collect();
+    rows[1] = rows[0].clone();
+    rows[3].fill(f32::MIN_POSITIVE);
+    let refs = rows.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    assert!(model.search_index(&[&[1.0]]).is_err());
+    let mut index = model.search_index(&refs)?;
+    assert!(index.score(&[1.0]).is_err());
+    for q in [0, 3, 4128] {
+        let scores = index.score(refs[q])?;
+        assert_eq!(scores.len(), refs.len());
+        for (i, row) in refs.iter().enumerate() {
+            let expected = row.iter().zip(refs[q]).map(|(x, y)| x * y).sum::<f32>();
+            assert_eq!(scores[i].to_bits(), expected.to_bits(), "query {q} row {i}");
+        }
+    }
+    Ok(())
+}
