@@ -1,4 +1,4 @@
-//! differ-tauri: core services and DINOv3 inference interface shared by the
+//! differ-core: core services and DINOv3 inference interface shared by the
 //! GPUI desktop application.
 
 pub mod commands;

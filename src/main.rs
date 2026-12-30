@@ -5,7 +5,7 @@ mod photos;
 mod probe;
 mod ui;
 
-use core_engine::{
+use differ_core::{
     services::{cache_service, image_service},
     state::{CacheStats, ProgressInfo},
 };

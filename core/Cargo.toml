@@ -1,5 +1,5 @@
 [package]
-name = "differ-tauri"
+name = "differ-core"
 version = "0.1.0"
 edition = "2021"
 
@@ -22,5 +22,5 @@ base64 = "0.22"
 tempfile = "3"
 
 [lib]
-name = "differ_tauri_lib"
+name = "differ_core"
 crate-type = ["rlib"]

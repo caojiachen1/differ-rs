@@ -1,6 +1,6 @@
 //! One owner for the CUDA context and feature snapshots. The GUI never waits on a model lock.
 use super::Photo;
-use core_engine::{
+use differ_core::{
     commands::inference::{create_backend, download_model_for_backend, resolve_model_path},
     dinov3::InferenceBackend,
     services::{cache_service as cache, similarity_service as sim},

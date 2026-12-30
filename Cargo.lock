@@ -1153,7 +1153,7 @@ name = "differ"
 version = "0.2.0"
 dependencies = [
  "async-channel 2.5.0",
- "differ-tauri",
+ "differ-core",
  "embed-resource",
  "env_logger",
  "gpui",
@@ -1162,7 +1162,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "differ-tauri"
+name = "differ-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
