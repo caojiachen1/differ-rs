@@ -5,6 +5,9 @@ edition = "2024"
 
 [dependencies]
 dino-rs = { path = "dino-rs" }
+half = "2.7"
+crc32fast = "1.5"
+sirocco = "0.4.3"
 gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
 serde = { workspace = true }
 anyhow = { workspace = true }

@@ -190,6 +190,7 @@ impl Differ {
                 true,
                 cx,
                 |s, _| {
+                    s.cache_choice = s.stats.as_ref().map(|st| st.precision).unwrap_or_default();
                     s.settings = true;
                     s.confirming = false;
                 },
@@ -755,7 +756,12 @@ impl Differ {
             )
             .when_some(self.stats.as_ref(), |d, stats| {
                 d.child(muted(format!(
-                    "特征缓存    {} 张    {:.1} MB",
+                    "特征缓存    {}    {} 张    {:.1} MiB",
+                    if stats.legacy {
+                        "旧版"
+                    } else {
+                        stats.precision.label()
+                    },
                     stats.cached_count,
                     stats.cache_size_bytes as f64 / 1048576.
                 )))
@@ -763,6 +769,40 @@ impl Differ {
     }
     fn options(&self, cx: &mut Context<Self>) -> Div {
         let enabled = !self.blocked();
+        let can_edit = enabled && !self.folder.is_empty();
+        let stats = self.stats.as_ref();
+        let current = stats.map(|st| st.precision).unwrap_or_default();
+        let legacy = stats.is_some_and(|st| st.legacy);
+        let has_cache = stats.is_some_and(|st| st.is_valid);
+        let selected = self.cache_choice;
+        let mut modes = row();
+        for (id, name, mode) in [
+            ("cache32", "FP32  无损", Precision::Fp32),
+            ("cache16", "FP16  均衡", Precision::Fp16),
+            ("cache8", "INT8  最小", Precision::Int8),
+        ] {
+            modes = modes.child(button(
+                id,
+                "",
+                name,
+                selected == mode,
+                can_edit,
+                cx,
+                move |s, _| {
+                    s.cache_choice = mode;
+                    s.confirming = false;
+                },
+            ));
+        }
+        let hint = if selected > current && has_cache {
+            "提高精度后，低精度记录需要重新提取。原图不受影响。"
+        } else {
+            match selected {
+                Precision::Fp32 => "逐位保留原始特征，搜索精度不变。",
+                Precision::Fp16 => "有损存储，相近结果的排序可能变化。恢复原精度需重新提取。",
+                Precision::Int8 => "有损量化，可能影响排序和阈值筛选。恢复原精度需重新提取。",
+            }
+        };
         let mut kinds = row();
         for (key, label) in [("rust-cuda", "Rust · CUDA")] {
             kinds = kinds.child(button(
@@ -780,14 +820,14 @@ impl Differ {
         }
         layer().bg(rgba(0x000000bd)).child(
             col()
-                .w(px(564.))
+                .w(px(592.))
                 .rounded_xl()
                 .border_1()
                 .border_color(rgb(LINE))
                 .bg(rgb(PANE))
                 .shadow_lg()
-                .p_6()
-                .gap_4()
+                .p_5()
+                .gap_2()
                 .child(row().child(heading("设置")).child(gap()).child(button(
                     "close",
                     "\u{e711}",
@@ -803,9 +843,11 @@ impl Differ {
                 .child(
                     row()
                         .child(
-                            muted(self.weights.clone().unwrap_or_else(|| {
-                                "自动查找本地 dinov3_vits16.bin 权重".into()
-                            }))
+                            muted(
+                                self.weights.clone().unwrap_or_else(|| {
+                                    "自动查找本地 dinov3_vits16.bin 权重".into()
+                                }),
+                            )
                             .flex_1()
                             .min_w_0(),
                         )
@@ -845,14 +887,67 @@ impl Differ {
                         ))),
                 )
                 .child(divider())
-                .child("当前图片库的特征缓存")
+                .child(row().child("当前图片库的特征缓存").child(gap()).when_some(
+                    stats.filter(|st| st.is_valid),
+                    |d, st| {
+                        d.child(muted(format!(
+                            "{}    {} 张    {:.2} MiB    空闲 {:.2} MiB",
+                            if legacy {
+                                "旧版 FP32"
+                            } else {
+                                current.label()
+                            },
+                            st.cached_count,
+                            st.cache_size_bytes as f64 / 1048576.,
+                            st.free_bytes as f64 / 1048576.
+                        )))
+                    },
+                ))
                 .child(muted(if self.folder.is_empty() {
                     "请先打开文件夹".to_string()
                 } else {
                     self.folder.clone()
                 }))
+                .child(modes)
+                .child(muted(hint))
+                .when(legacy, |d| {
+                    d.child(muted(
+                        "应用后升级为新版格式。旧版 Differ 无法读取新版缓存。",
+                    ))
+                })
+                .when_some(stats.filter(|st| st.pending > 0), |d, st| {
+                    d.child(muted(format!(
+                        "{} 张待更新，点击主界面的「提取特征」即可重新生成。",
+                        st.pending
+                    )))
+                })
                 .child(
                     row()
+                        .child(button(
+                            "apply-cache",
+                            "",
+                            "应用并压缩",
+                            true,
+                            can_edit,
+                            cx,
+                            move |s, cx| {
+                                s.confirming = false;
+                                s.submit(Job::ApplyCache(selected), cx)
+                            },
+                        ))
+                        .child(button(
+                            "compact-cache",
+                            "",
+                            "清理并压实",
+                            false,
+                            can_edit && has_cache,
+                            cx,
+                            |s, cx| {
+                                s.confirming = false;
+                                s.submit(Job::CompactCache, cx)
+                            },
+                        ))
+                        .child(gap())
                         .child(
                             button(
                                 "delete",
@@ -863,7 +958,7 @@ impl Differ {
                                     "清除缓存"
                                 },
                                 false,
-                                enabled && !self.folder.is_empty(),
+                                can_edit && has_cache,
                                 cx,
                                 |s, cx| {
                                     if s.confirming {

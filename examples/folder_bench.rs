@@ -122,6 +122,33 @@ mod tests {
                 .all(|(a, b)| a.0.path == b.0.path && a.1 == b.1)
         );
         assert_eq!(second.last().unwrap().0.file_name, "050.png");
+
+        // Reopen the same generated library at each precision. A downgrade
+        // reuses the stored descriptors. An upgrade must run inference again.
+        use cache_service::Precision;
+        for mode in [Precision::Fp16, Precision::Int8, Precision::Fp32] {
+            cache_service::apply_precision(folder, mode)?;
+            let expected_pending = if mode == Precision::Fp32 { 50 } else { 0 };
+            assert_eq!(
+                cache_service::get_cache_stats(folder)?.pending,
+                expected_pending
+            );
+            let (items, hits, fresh) =
+                extract_features_for_folder_with_progress(model.as_ref(), folder, false, |_| {})?;
+            assert_eq!(
+                (items.len(), hits, fresh),
+                (50, 50 - expected_pending, expected_pending)
+            );
+            for ((a, av), (b, bv)) in items.iter().zip(&second) {
+                assert_eq!(a.path, b.path);
+                assert!(differ::dinov3::cosine_similarity(av, bv) > 0.999);
+            }
+            let stats = cache_service::get_cache_stats(folder)?;
+            assert_eq!(
+                (stats.precision, stats.cached_count, stats.pending),
+                (mode, 50, 0)
+            );
+        }
         Ok(())
     }
 }

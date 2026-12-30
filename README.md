@@ -18,6 +18,22 @@ Ctrl+O opens a folder, Ctrl+F focuses the filename filter and F5 rescans. Click 
 
 The library and matches use virtual rows with two rows of lookahead. A bounded queue feeds up to eight image workers. The cache holds at most 512 thumbnails of up to 224 pixels per side and releases GPUI atlas entries on eviction. Model operations and SQLite writes run off the UI thread. Reload the folder with F5 after external changes.
 
+## Feature cache
+
+Open a library, go to **设置 → 当前图片库的特征缓存**, choose a format and click **应用并压缩**. Each folder stores its choice in `.differ_cache.db`. New databases use lossless FP32. Applying the current precision also compacts the database. Clearing the cache deletes the database and resets this preference.
+
+| Storage | How it works | Effect on search |
+| --- | --- | --- |
+| FP32 无损 | Stores every original bit, including the sign and mantissa | Exact feature round trip |
+| FP16 均衡 | Rounds each component to a half-precision float | Close matches can change order |
+| INT8 最小 | Uses signed bytes with a separate scale per vector | Scores can cross a threshold or change order |
+
+This setting controls disk storage. Freshly computed features stay in full precision in memory. Reloaded FP16 and INT8 vectors are normalized before scoring. Increasing precision marks lower-precision rows for re-extraction. Use **提取特征** to regenerate them from the images. A conversion alone cannot recover discarded bits.
+
+The app can read and update legacy `ImageFeatures` caches until you explicitly convert them. Older clients cannot use the compact rows. Close other clients and leave temporary free space for the SQLite transaction and subsequent compaction. Conversion needs no model. A failed conversion rolls back the rows and setting. If compaction fails after conversion, the new setting is already saved and you can retry compaction.
+
+Each row uses the smallest of raw bytes, bit packing and DEFLATE, with a CRC for corruption detection. The database shares the library path prefix and removes the duplicate path index during compaction. **清理并压实** removes cached entries for missing files with accessible parent directories and reclaims space. It skips paths outside the library and dot-prefixed entries. A completed recursive indexing run with no skipped files also checks compact caches for stale entries and reclaims large blocks of free space. Cache maintenance never modifies source images.
+
 ## Folder throughput and the status bar
 
 The desktop starts maximized with a grayscale theme and a #202020 canvas. During indexing, the progress rate counts only successfully extracted new rows. It is a smoothed recent sample. The final average divides the new row count by the entire indexing time, including scanning, cache lookup and write completion. Fully cached runs show the hit count without a throughput estimate.
@@ -28,7 +44,7 @@ For a new database the writer creates the schema concurrently with extraction. S
 
 At 256 px, x86-64 CPUs with AVX-512 VNNI and BW can stream PNG rows into the vertical Lanczos3 pass. This path accepts static 8-bit RGB or RGBA inputs with both dimensions from 257 through 4096 and limits both the file and the decoded pixels to 32 MiB each. It retains the DEFLATE dictionary, recent rows and the reduced intermediate. VBMI and VL enable an additional horizontal RGB pass for widths up to 1280 when all required taps fit in the SIMD window. Other widths and RGBA use the standard horizontal pass. Unsupported CPUs and inputs keep the existing full-frame paths.
 
-Eligible JPEGs use the CUDA Toolkit 13 nvJPEG hybrid backend with two-pass Lanczos3 resizing on the GPU. The GPU path accepts one or three components, dimensions up to 12,288 per axis and at most 192 MiB of decoded RGB. Outputs larger than 8 MiB use the four shared decoder streams to limit peak allocations. On those streams baseline JPEGs use the decoupled GPU hybrid decoder when available. Progressive JPEGs retain the hybrid decoder. The stream pool recycles resized device buffers only after all copies and inference have completed. Other formats and unsupported JPEGs use Rust decoding and resampling. Windows loads nvjpeg64_13.dll from the CUDA_PATH bin/x64 directory when available. Set DIFFER_NO_NVJPEG=1 to force Rust decoding. The decoders can differ in rounding and chroma upsampling. The model and feature-cache format are unchanged.
+Eligible JPEGs use the CUDA Toolkit 13 nvJPEG hybrid backend with two-pass Lanczos3 resizing on the GPU. The GPU path accepts one or three components, dimensions up to 12,288 per axis and at most 192 MiB of decoded RGB. Outputs larger than 8 MiB use the four shared decoder streams to limit peak allocations. On those streams baseline JPEGs use the decoupled GPU hybrid decoder when available. Progressive JPEGs retain the hybrid decoder. The stream pool recycles resized device buffers only after all copies and inference have completed. Other formats and unsupported JPEGs use Rust decoding and resampling. Windows loads nvjpeg64_13.dll from the CUDA_PATH bin/x64 directory when available. Set DIFFER_NO_NVJPEG=1 to force Rust decoding. The decoders can differ in rounding and chroma upsampling.
 
 For a read-only benchmark of an existing folder, run the following from the workspace root. Only aggregate counts and timings are printed. Each pass writes to a fresh temporary database. The benchmark reports model loading separately and checks that the number of stored SQLite rows equals the number of newly extracted features after each timed run. new_ips includes the temporary SQLite writes, total_ips also includes enumeration. The first progress event measures one complete model batch. Later segment rates use fresh row counts over each interval. The rolling_ips column reports the same smoothed sample as the desktop status bar.
 

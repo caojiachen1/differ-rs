@@ -116,9 +116,17 @@ pub struct SimilarityResult {
 }
 
 /// Cache statistics for a folder.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CacheStats {
-    /// Number of cached features.
+    pub precision: crate::services::cache_service::Precision,
+    /// Still using the original ImageFeatures schema.
+    pub legacy: bool,
+    /// Lower-precision rows that need fresh inference before reuse.
+    pub pending: usize,
+    /// Free SQLite pages eligible for reclamation.
+    pub free_bytes: u64,
+    /// Number of rows stored at the selected precision.
     pub cached_count: usize,
     /// Total cache size in bytes.
     pub cache_size_bytes: u64,

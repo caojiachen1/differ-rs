@@ -5,6 +5,7 @@ mod photos;
 mod probe;
 mod ui;
 
+use cache_service::Precision;
 use differ::{
     services::{cache_service, image_service},
     state::{CacheStats, ProgressInfo},
@@ -49,6 +50,7 @@ enum Busy {
     Search,
     Compare,
     Clear,
+    Cache,
 }
 
 struct Differ {
@@ -82,6 +84,7 @@ struct Differ {
     error: bool,
     settings: bool,
     confirming: bool,
+    cache_choice: Precision,
     menu: Option<(Point<Pixels>, Position)>,
     preview: Option<Position>,
     searched: bool,
@@ -178,6 +181,7 @@ impl Differ {
             error: false,
             settings: false,
             confirming: false,
+            cache_choice: Precision::default(),
             menu: None,
             preview: None,
             searched: false,
@@ -245,6 +249,7 @@ impl Differ {
                     Ok((folder, catalog, shown, stats, elapsed)) => {
                         s.reset_results();
                         s.target.clear();
+                        s.cache_choice = stats.as_ref().map(|st| st.precision).unwrap_or_default();
                         s.stats = stats;
                         s.folder = folder;
                         s.photos.reset(cx);
@@ -299,6 +304,8 @@ impl Differ {
             Job::Search(_) => (Busy::Search, "正在查找相似图片…"),
             Job::Compare(_) => (Busy::Compare, "正在比较文件夹…"),
             Job::Clear => (Busy::Clear, "清除特征缓存…"),
+            Job::ApplyCache(_) => (Busy::Cache, "正在转换并压实缓存…"),
+            Job::CompactCache => (Busy::Cache, "正在清理失效记录并压实缓存…"),
             Job::Refresh => return,
         };
         if busy != Busy::Loading && self.folder.is_empty() {
@@ -341,6 +348,7 @@ impl Differ {
                 self.progress = None;
                 self.delayed = false;
                 if stats.is_some() && (busy != Some(Busy::Search) || self.target.is_empty()) {
+                    self.cache_choice = stats.as_ref().map(|st| st.precision).unwrap_or_default();
                     self.stats = stats;
                 }
                 let ms = elapsed.as_secs_f64() * 1000.;
@@ -369,7 +377,7 @@ impl Differ {
                         self.report(format!("{text}    {ms:.1} ms"));
                     }
                     Ok(Output::Done(msg)) => {
-                        if busy == Some(Busy::Clear) {
+                        if matches!(busy, Some(Busy::Clear | Busy::Cache)) {
                             self.reset_results();
                         }
                         self.report(format!("{msg}    {ms:.1} ms"));

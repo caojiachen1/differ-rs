@@ -17,6 +17,8 @@ pub enum Job {
     Load(&'static str, Option<String>),
     Refresh,
     Clear,
+    ApplyCache(cache::Precision),
+    CompactCache,
     Extract,
     Search(String),
     Compare(String),
@@ -89,6 +91,41 @@ impl Engine {
             Job::Auto => return self.load("rust-cuda", None, false),
             Job::Load(kind, path) => return self.load(kind, path.as_deref(), true),
 
+            Job::ApplyCache(mode) => {
+                self.snapshots.clear();
+                let before = cache::get_cache_stats(folder)?.cache_size_bytes;
+                cache::apply_precision(folder, *mode)?;
+                let stats = cache::get_cache_stats(folder)?;
+                let msg = if stats.pending > 0 {
+                    format!(
+                        "已切换到 {}，请重新提取 {} 张特征",
+                        mode.label(),
+                        stats.pending
+                    )
+                } else if before > stats.cache_size_bytes {
+                    format!(
+                        "已应用 {}，{:.2} → {:.2} MiB，节省 {:.1}%",
+                        mode.label(),
+                        before as f64 / 1048576.,
+                        stats.cache_size_bytes as f64 / 1048576.,
+                        (before - stats.cache_size_bytes) as f64 * 100. / before as f64
+                    )
+                } else {
+                    format!(
+                        "已应用 {}，缓存 {:.2} MiB",
+                        mode.label(),
+                        stats.cache_size_bytes as f64 / 1048576.
+                    )
+                };
+                return Ok(Output::Done(msg));
+            }
+            Job::CompactCache => {
+                self.snapshots.clear();
+                let removed = cache::prune_missing(folder, None)?;
+                return Ok(Output::Done(format!(
+                    "已清理 {removed} 条失效记录并压实缓存"
+                )));
+            }
             Job::Clear => {
                 cache::clear_cache(folder)?;
                 self.snapshots.clear();
@@ -106,6 +143,12 @@ impl Engine {
                 let (items, hits, fresh) =
                     sim::extract_entries_with_progress(backend, folder, entries, progress)?;
                 let skipped = total.saturating_sub(items.len());
+                if req.recursive && skipped == 0 && total > 0 {
+                    let seen = items.iter().map(|(entry, _)| entry.path.as_str()).collect();
+                    if let Err(e) = cache::prune_missing(folder, Some(&seen)) {
+                        log::warn!("Cache cleanup skipped: {e}");
+                    }
+                }
                 let snapshot = sim::build_folder_snapshot(folder, dim, items);
                 store_snapshot(&mut self.snapshots, key, snapshot);
                 Ok(Output::Indexed {
