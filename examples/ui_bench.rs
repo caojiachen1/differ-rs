@@ -53,6 +53,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         || report.contains("FAILED")
         || (cancel && !report.contains("cancelled_cached="))
         || ![
+            "library_drag=true",
+            "results_drag=true",
             "compare_exact=true",
             "cross_search_exact=true",
             "cross_snapshot=true",

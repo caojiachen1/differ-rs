@@ -4,6 +4,7 @@ mod input;
 mod photos;
 mod probe;
 mod progress;
+mod scrollbar;
 mod ui;
 
 use cache_service::Precision;
@@ -70,6 +71,7 @@ struct Differ {
     matches: UniformListScrollHandle,
     threshold: i32,
     dragging: bool,
+    scroll_drag: Option<scrollbar::Drag>,
     slider: Bounds<Pixels>,
     backend: &'static str,
     selected: &'static str,
@@ -169,6 +171,7 @@ impl Differ {
             matches: UniformListScrollHandle::new(),
             threshold: 90,
             dragging: false,
+            scroll_drag: None,
             slider: Bounds::default(),
             backend: "",
             selected: "rust-cuda",

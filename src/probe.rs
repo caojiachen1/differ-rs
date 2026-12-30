@@ -1,5 +1,21 @@
 //! Opt-in window benchmark. Only the benchmark driver passes generated fixture paths.
 use super::*;
+
+// Use the current viewport and the same drag geometry as pointer events.
+fn drag_to_end(panel: Panel, list: &UniformListScrollHandle, cx: &mut Context<Differ>) {
+    let handle = list.0.borrow().base_handle.clone();
+    let bounds = handle.bounds();
+    if let Some(drag) = scrollbar::Drag::begin(panel, &handle, bounds.top() + px(5.)) {
+        drag.move_to(bounds.bottom() - px(1.));
+        cx.notify();
+    }
+}
+
+fn at_end(list: &UniformListScrollHandle) -> bool {
+    let handle = &list.0.borrow().base_handle;
+    handle.max_offset().height > px(0.)
+        && (handle.offset().y + handle.max_offset().height).abs() < px(1.)
+}
 pub struct Probe {
     started: Instant,
     last: Instant,
@@ -74,6 +90,11 @@ impl Differ {
                 p.stage = 1;
             }
             1 if !self.blocked() => {
+                drag_to_end(Panel::Library, &self.grid, cx);
+                p.stage = 11;
+            }
+            11 => {
+                p.record(format!("library_drag={}", at_end(&self.grid)));
                 p.stage = 2;
                 p.decoded = self.photos.decoded;
                 self.grid.scroll_to_item_strict(1, ScrollStrategy::Top);
@@ -142,6 +163,17 @@ impl Differ {
                     "snapshot_p50_ms={:.3} snapshot_p95_ms={:.3}",
                     p.hot[10], p.hot[18]
                 ));
+                p.stage = 12;
+                cx.notify();
+            }
+            12 => {
+                drag_to_end(Panel::Results, &self.matches, cx);
+                p.stage = 13;
+            }
+            13 => {
+                let grid_top = self.grid.0.borrow().base_handle.offset().y == px(0.);
+                let ok = at_end(&self.matches) && grid_top;
+                p.record(format!("results_drag={ok}"));
                 self.target = p.target.clone();
                 self.submit(Job::Compare(self.target.clone()), cx);
                 p.stage = 5;

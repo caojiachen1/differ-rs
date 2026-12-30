@@ -264,13 +264,7 @@ impl Differ {
                 )
             })
     }
-    fn card(
-        &mut self,
-        pos: Position,
-        width: f32,
-        height: f32,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    fn card(&mut self, pos: Position, side: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         let photo = self.photo(pos).unwrap();
         let selected = self.source.as_ref().is_some_and(|p| p.path == photo.path);
         let thumb = self.photos.get(&photo.path, false);
@@ -283,7 +277,7 @@ impl Differ {
         col()
             .id((id, pos.1))
             .flex_none()
-            .w(px(width))
+            .w(px(side))
             .gap_1()
             .cursor_pointer()
             .overflow_hidden()
@@ -310,23 +304,22 @@ impl Differ {
             .child(
                 div()
                     .relative()
-                    .w_full()
-                    .h(px(height))
-                    .rounded_lg()
+                    .size(px(side))
+                    .flex_none()
+                    .p(px(2.))
                     .overflow_hidden()
-                    .bg(rgb(TILE))
+                    .bg(rgb(0))
                     .flex()
                     .justify_center()
                     .items_center()
                     .when_some(thumb, |d, t| {
-                        d.child(img(t).size_full().object_fit(ObjectFit::Cover))
+                        d.child(img(t).size_full().object_fit(ObjectFit::ScaleDown))
                     })
                     .when(failed, |d| d.child(muted("解码失败")))
                     .child(
                         div()
                             .absolute()
                             .inset_0()
-                            .rounded_lg()
                             .border_2()
                             .border_color(if selected {
                                 rgb(ACCENT).into()
@@ -334,36 +327,42 @@ impl Differ {
                                 transparent_black()
                             })
                             .hover(|d| d.border_color(rgb(ACCENT))),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .child(
+                        muted(photo.name)
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(rgb(if selected { ACCENT } else { SUB })),
                     )
                     .when_some(photo.score, |d, v| {
                         d.child(
-                            badge(format!("{:.1}%", (v * 100.).clamp(0., 100.)))
-                                .absolute()
-                                .bottom_2()
-                                .left_2(),
+                            div()
+                                .flex_none()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("{:.1}%", (v * 100.).clamp(0., 100.))),
                         )
                     }),
-            )
-            .child(
-                muted(photo.name)
-                    .w_full()
-                    .text_color(rgb(if selected { ACCENT } else { SUB })),
             )
     }
 
     fn list(&self, panel: Panel, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let left = panel == Panel::Library;
+        let width = width - scrollbar::GUTTER;
         let cols = if left {
             (width / 164.).floor().max(2.) as usize
         } else {
             2
         };
         let card = ((width - 12. * (cols - 1) as f32) / cols as f32).floor();
-        let height = (card * 0.77).round();
         let n = self.count(panel);
         let rows = n.div_ceil(cols);
         let scroll = if left { &self.grid } else { &self.matches };
-        uniform_list(
+        let list = uniform_list(
             if left { "library" } else { "results" },
             rows,
             cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
@@ -371,11 +370,11 @@ impl Differ {
                 let items = range
                     .map(|r| {
                         let cards = (r * cols..((r + 1) * cols).min(n))
-                            .map(|i| s.card(Position(panel, i), card, height, cx))
+                            .map(|i| s.card(Position(panel, i), card, cx))
                             .collect::<Vec<_>>();
                         row()
-                            .h(px(height + 39.))
-                            .gap_3()
+                            .h(px(card + 39.))
+                            .gap(px(12.))
                             .items_start()
                             .children(cards)
                     })
@@ -389,7 +388,12 @@ impl Differ {
             }),
         )
         .track_scroll(scroll.clone())
-        .size_full()
+        .size_full();
+        div()
+            .relative()
+            .size_full()
+            .child(list)
+            .child(self.scrollbar(panel, scroll, cx))
     }
     fn library(&self, width: f32, w: &Window, cx: &mut Context<Self>) -> Div {
         let focused = self.filter.read(cx).focus.is_focused(w);
@@ -653,11 +657,11 @@ impl Differ {
                                 .id("source")
                                 .size(px(72.))
                                 .flex_none()
-                                .rounded_md()
+                                .bg(rgb(0))
                                 .overflow_hidden()
                                 .cursor_pointer()
                                 .when_some(t, |d, t| {
-                                    d.child(img(t).size_full().object_fit(ObjectFit::Cover))
+                                    d.child(img(t).size_full().object_fit(ObjectFit::ScaleDown))
                                 })
                                 .on_click(cx.listener(|s, _, _, cx| {
                                     s.view(Position(Panel::Source, 0), cx);
@@ -1233,6 +1237,14 @@ impl Render for Differ {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+                if let Some(drag) = &s.scroll_drag {
+                    if e.pressed_button == Some(MouseButton::Left) {
+                        drag.move_to(e.position.y);
+                    } else {
+                        s.scroll_drag = None;
+                    }
+                    cx.notify();
+                }
                 if s.dragging {
                     if e.pressed_button == Some(MouseButton::Left) {
                         s.slide(e.position.x);
@@ -1244,7 +1256,12 @@ impl Render for Differ {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|s, _, _, _| s.dragging = false),
+                cx.listener(|s, _, _, cx| {
+                    s.dragging = false;
+                    if s.scroll_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
             )
             .child(self.bar(cx))
             .child(
