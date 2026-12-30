@@ -4,16 +4,14 @@
 **/*.rs.bk
 *.pdb
 
-# Node / frontend
-/node_modules
-/dist
 *.log
 
-# Local model weights and generated inference artifacts
-/models
+# Local leftovers from the legacy frontend toolchain
+/node_modules
+/dist
 
-# Benchmark results (bench_perf.bat output)
-/bench_results
+# Local model weights
+/models
 
 # OS / editor
 .DS_Store
@@ -23,14 +21,6 @@ Thumbs.db
 
 test/
 
-# Generated baseline-scan JPEGs (dinov3-ggml mkbaseline output)
+# Generated benchmark folders
 /test_baseline
-
-# Generated benchmark folder
-/bench_img
-/bench_img_base
-/bench_img_prog
-/bench_real_base
-/bench_real_prog
-/bench_scan_50k
 /bench*

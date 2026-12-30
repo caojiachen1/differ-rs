@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Convert PyTorch DINOv2/v3 ViT weights to raw binary format for ggml_vit.
+Convert PyTorch DINOv2/v3 ViT weights to raw binary format for the ViT engine.
 
 Usage:
     python convert_weights.py --input model.pth --output weights.bin [--model vit_small_16]
@@ -198,7 +198,7 @@ def convert_dinov2_weights(state_dict: dict, config: dict, output_path: str):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Convert DINOv2/v3 weights to GGML binary format")
+    parser = argparse.ArgumentParser(description="Convert DINOv2/v3 weights to raw F32 binary format")
     parser.add_argument("--input", "-i", required=True, help="Path to PyTorch model (.pth)")
     parser.add_argument("--output", "-o", required=True, help="Output binary file path")
     parser.add_argument("--model", "-m", default="vit_small_16", choices=CONFIGS.keys(),

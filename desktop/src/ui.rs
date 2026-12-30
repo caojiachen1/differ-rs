@@ -764,11 +764,7 @@ impl Differ {
     fn options(&self, cx: &mut Context<Self>) -> Div {
         let enabled = !self.blocked();
         let mut kinds = row();
-        for (key, label) in [
-            #[cfg(feature = "compat")]
-            ("ggml", "GGML · CUDA"),
-            ("rust-cuda", "Rust · CUDA"),
-        ] {
+        for (key, label) in [("rust-cuda", "Rust · CUDA")] {
             kinds = kinds.child(button(
                 key,
                 "",
@@ -808,11 +804,7 @@ impl Differ {
                     row()
                         .child(
                             muted(self.weights.clone().unwrap_or_else(|| {
-                                if cfg!(feature = "compat") {
-                                    "自动查找权重，缺失时点击加载将下载模型".into()
-                                } else {
-                                    "自动查找本地 dinov3_vits16.bin 权重".into()
-                                }
+                                "自动查找本地 dinov3_vits16.bin 权重".into()
                             }))
                             .flex_1()
                             .min_w_0(),

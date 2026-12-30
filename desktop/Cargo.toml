@@ -3,11 +3,8 @@ name = "differ"
 version = "0.2.0"
 edition = "2024"
 
-[features]
-compat = ["core_engine/ggml-cuda"]
-
 [dependencies]
-core_engine = { package = "differ-tauri", path = "../src-tauri", default-features = false, features = ["rust-cuda"] }
+core_engine = { package = "differ-tauri", path = "../src-tauri" }
 gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
 image = { workspace = true }
 async-channel = "2"

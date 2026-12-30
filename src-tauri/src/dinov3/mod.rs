@@ -1,30 +1,26 @@
-//! dinov3: DINOv3-based image feature extraction (merged from the former
-//! `dinov3-core` crate).
+//! dinov3: DINOv3-based image feature extraction.
 //!
 //! Provides:
-//! - Model configuration presets for various ViT architectures
-//! - Image preprocessing pipeline (resize, normalize, NCHW format)
+//! - Model configuration presets for ViT architectures
 //! - Post-processing utilities (L2 normalization, cosine similarity)
-//! - Backend abstraction for multiple inference engines (GGML and Rust CUDA)
+//! - Backend abstraction for the Rust CUDA engine
 
 pub mod backend;
 pub mod config;
 pub mod model;
 pub mod postprocessing;
-pub mod preprocessing;
 
 // Re-export key types for convenience
 pub use config::ModelConfig;
 pub use model::ModelInfo;
 pub use postprocessing::{cosine_similarity, find_similar, l2_normalize};
-pub use preprocessing::preprocess_image;
 
 /// Path to the test images directory (relative to the workspace root).
 pub const TEST_IMAGES_DIR: &str = "../test";
 
-/// Trait defining the interface for all inference backends.
+/// Trait defining the interface for the inference backend.
 ///
-/// Each backend (GGML and Rust CUDA) must implement this trait to provide
+/// The Rust CUDA backend implements this trait to provide
 /// model loading and feature extraction capabilities.
 pub trait InferenceBackend: Send + Sync {
     /// Load a model from the specified path.

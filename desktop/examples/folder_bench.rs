@@ -1,5 +1,5 @@
 //! Read-only folder timing. Feature writes go to a fresh temporary database.
-//! Usage: folder_bench <folder> [limit] [rounds] [rust-cuda|ggml]
+//! Usage: folder_bench <folder> [limit] [rounds]
 use core_engine::{
     commands::inference::{create_backend, resolve_model_path},
     services::{image_service, similarity_service},
@@ -13,7 +13,7 @@ fn main() -> Result<(), String> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(4096usize);
     let rounds = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1usize);
-    let kind = args.get(4).map(String::as_str).unwrap_or("rust-cuda");
+    let kind = "rust-cuda";
     let load = Instant::now();
     let model = create_backend(kind, &resolve_model_path(kind, None)?)?;
     println!("model_ms={:.1}", load.elapsed().as_secs_f64() * 1000.);

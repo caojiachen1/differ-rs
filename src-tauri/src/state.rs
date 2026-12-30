@@ -1,43 +1,12 @@
-//! Application state management for the Tauri backend.
+//! Shared data types for the differ core services.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
-use crate::dinov3::InferenceBackend;
 use serde::{Deserialize, Serialize};
 
 /// How many folder snapshots to keep resident. Each costs roughly
 /// `images x feature_dim x 4` bytes (~77 MB for 50k images at 384 dims).
 const MAX_FOLDER_SNAPSHOTS: usize = 4;
-
-/// Main application state shared across Tauri commands.
-pub struct AppState {
-    /// The inference backend (DINOv3 model), wrapped in Arc for cloning into spawn_blocking.
-    pub backend: Arc<Mutex<Option<Box<dyn InferenceBackend>>>>,
-    /// Which backend is currently loaded ("ggml", "rust-cuda" or "none").
-    /// Arc so the startup auto-load thread can update it after `manage()`.
-    pub backend_name: Arc<Mutex<String>>,
-    /// In-memory feature snapshots per folder, keyed by folder path. Repeated
-    /// searches against a snapshot skip the folder scan and the full cache
-    /// table load and run pure in-memory ranking (~ms for 50k images).
-    pub folder_snapshots: Arc<Mutex<HashMap<String, FolderSnapshot>>>,
-}
-
-impl AppState {
-    pub fn new() -> Self {
-        Self {
-            backend: Arc::new(Mutex::new(None)),
-            backend_name: Arc::new(Mutex::new("none".to_string())),
-            folder_snapshots: Arc::new(Mutex::new(HashMap::new())),
-        }
-    }
-}
-
-impl Default for AppState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 /// A folder's features loaded into memory for instant repeated searches.
 ///

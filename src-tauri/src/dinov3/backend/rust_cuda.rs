@@ -1,4 +1,4 @@
-//! ViT-S/16 pooled Rust backend, independent of GGML execution.
+//! ViT-S/16 pooled Rust backend on CUDA.
 use crate::dinov3::{InferenceBackend, ModelConfig, ModelInfo};
 use anyhow::{ensure, Context, Result};
 use dino_rs::Dino;

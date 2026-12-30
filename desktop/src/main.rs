@@ -165,11 +165,7 @@ impl Differ {
             dragging: false,
             slider: Bounds::default(),
             backend: "",
-            selected: if cfg!(feature = "compat") {
-                "ggml"
-            } else {
-                "rust-cuda"
-            },
+            selected: "rust-cuda",
             weights: None,
             requests,
             scanning: false,

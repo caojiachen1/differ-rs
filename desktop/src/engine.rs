@@ -86,14 +86,7 @@ impl Engine {
     fn run(&mut self, req: &Request, progress: impl FnMut(ProgressInfo)) -> Result<Output, String> {
         let folder = &req.folder;
         match &req.job {
-            #[cfg(not(feature = "compat"))]
             Job::Auto => return self.load("rust-cuda", None, false),
-            #[cfg(feature = "compat")]
-            Job::Auto => {
-                return self
-                    .load("ggml", None, false)
-                    .or_else(|_| self.load("rust-cuda", None, false));
-            }
             Job::Load(kind, path) => return self.load(kind, path.as_deref(), true),
 
             Job::Clear => {
