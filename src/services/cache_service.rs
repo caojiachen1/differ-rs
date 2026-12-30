@@ -17,9 +17,9 @@ use std::{
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum Precision {
+    #[default]
     Int8 = 8,
     Fp16 = 16,
-    #[default]
     Fp32 = 32,
 }
 
@@ -238,7 +238,7 @@ pub fn open_cache(folder_path: &str) -> Result<Connection, String> {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
         if !table(&tx, "CacheInfo")? && !table(&tx, "ImageFeatures")? {
-            init(&tx, folder_path, Precision::Fp32, false)?;
+            init(&tx, folder_path, Precision::default(), false)?;
         }
         tx.commit().map_err(sql_error)?;
     }
@@ -712,6 +712,7 @@ mod tests {
         std::fs::write(&img_path, b"fake image data").unwrap();
         let img_path_str = img_path.to_str().unwrap();
 
+        apply_precision(folder_path, Precision::Fp32).unwrap();
         let mut conn = open_cache(folder_path).unwrap();
 
         let features = vec![1.0f32, 2.0, 3.0, 4.0];
@@ -751,6 +752,7 @@ mod tests {
         std::fs::write(&img, b"x").unwrap();
         let img_str = img.to_str().unwrap();
 
+        apply_precision(folder_path, Precision::Fp32).unwrap();
         let conn = open_cache(folder_path).unwrap();
         store_features(&conn, img_str, &[1.0f32, 2.0]).unwrap();
 

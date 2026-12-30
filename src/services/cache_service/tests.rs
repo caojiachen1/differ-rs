@@ -90,7 +90,9 @@ fn legacy_conversion_and_precision_upgrade() -> Result<(), String> {
     let conn = legacy(folder);
     store_features(&conn, path, &v)?;
     drop(conn);
-    assert!(get_cache_stats(folder)?.legacy);
+    let stats = get_cache_stats(folder)?;
+    assert!(stats.legacy);
+    assert_eq!(stats.precision, Precision::Fp32);
     let read = || -> Result<Vec<f32>, String> {
         let db = open_cache(folder)?;
         let got = get_features(&db, path, 384)?.unwrap();
@@ -139,6 +141,32 @@ fn interrupted_conversion_rolls_back() -> Result<(), String> {
     Ok(())
 }
 #[test]
+fn new_and_cleared_caches_default_to_int8() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let folder = dir.path().to_str().unwrap();
+    let file = dir.path().join("sample.png");
+    std::fs::write(&file, b"x").unwrap();
+    let path = file.to_str().unwrap();
+    let v = vector(42);
+    assert_eq!(get_cache_stats(folder)?.precision, Precision::Int8);
+    store_features(&open_cache(folder)?, path, &v)?;
+    let stats = get_cache_stats(folder)?;
+    assert_eq!((stats.precision, stats.cached_count), (Precision::Int8, 1));
+    let restored = get_features(&open_cache(folder)?, path, v.len())?.unwrap();
+    let encoded = Codec::default().encode(Precision::Int8, &v)?;
+    assert!(same(
+        &restored,
+        &codec::decode(Precision::Int8, v.len(), &encoded).unwrap()
+    ));
+
+    apply_precision(folder, Precision::Fp16)?;
+    assert_eq!(Layout::read(&open_cache(folder)?)?.mode, Precision::Fp16);
+    clear_cache(folder)?;
+    assert_eq!(Layout::read(&open_cache(folder)?)?.mode, Precision::Int8);
+    Ok(())
+}
+
+#[test]
 fn compact_new_scan_preserves_rows_and_precision() -> Result<(), String> {
     let dir = tempdir().unwrap();
     let folder = dir.path().to_str().unwrap();
@@ -146,6 +174,7 @@ fn compact_new_scan_preserves_rows_and_precision() -> Result<(), String> {
     std::fs::write(&file, b"x").unwrap();
     let path = file.to_str().unwrap();
     let v = vector(19);
+    apply_precision(folder, Precision::Fp32)?;
     store_features(&open_cache(folder)?, path, &v)?;
     for _ in 0..2 {
         apply_precision(folder, Precision::Fp32)?;
@@ -162,6 +191,7 @@ fn damaged_compact_row_is_a_miss_and_blocks_conversion() -> Result<(), String> {
     let folder = dir.path().to_str().unwrap();
     let a = dir.path().join("a.png");
     let b = dir.path().join("b.png");
+    apply_precision(folder, Precision::Fp32)?;
     let mut conn = open_cache(folder)?;
     let tx = conn.transaction().unwrap();
     for path in [&a, &b] {

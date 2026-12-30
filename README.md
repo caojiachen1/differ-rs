@@ -22,7 +22,7 @@ During a folder scan, feature extraction, search or folder comparison, click **�
 
 ## Feature cache
 
-Open a library, go to **设置 → 当前图片库的特征缓存**, choose a format and click **应用并压缩**. Each folder stores its choice in `.differ_cache.db`. New databases use lossless FP32. Applying the current precision also compacts the database. Clearing the cache deletes the database and resets this preference.
+Open a library, go to **设置 → 当前图片库的特征缓存**, choose a format and click **应用并压缩**. Each folder stores its choice in `.differ_cache.db`. New databases default to INT8. Existing caches keep their precision. Applying the current precision also compacts the database. Clearing the cache deletes the database and resets the choice to INT8.
 
 | Storage | How it works | Effect on search |
 | --- | --- | --- |

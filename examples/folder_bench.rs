@@ -107,7 +107,9 @@ mod tests {
                 }
             });
         assert_eq!(partial.unwrap_err(), "已取消");
-        assert_eq!(cache_service::get_cache_stats(folder)?.cached_count, group);
+        let stats = cache_service::get_cache_stats(folder)?;
+        assert_eq!(stats.precision, cache_service::Precision::Int8);
+        assert_eq!(stats.cached_count, group);
         let (rows, hits, fresh) =
             extract_features_for_folder_with_progress(model.as_ref(), folder, false, |_| {})?;
         assert_eq!((rows.len(), hits, fresh), (n, group, n - group));
@@ -143,6 +145,8 @@ mod tests {
     fn mixed_cache_and_broken_input() -> Result<(), String> {
         let tmp = tempfile::tempdir().unwrap();
         let folder = tmp.path().to_str().unwrap();
+        // The cache-hit comparison below requires a bit-exact round trip.
+        cache_service::apply_precision(folder, Precision::Fp32)?;
         let model = create_backend("rust-cuda", &resolve_model_path("rust-cuda", None)?)?;
         let save = |n: u8| {
             let path = tmp.path().join(format!("{n:03}.png"));
