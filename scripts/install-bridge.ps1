@@ -48,9 +48,17 @@ New-Item -Path $dir -ItemType Directory -Force | Out-Null
 Copy-Item -LiteralPath $source -Destination $binary -Force
 $utf8 = [Text.UTF8Encoding]::new($false)
 $data = @{origin=$origin; input=$inputRoot; output=$outputRoot; libraries=$extras}
-[IO.File]::WriteAllText($config, ($data | ConvertTo-Json), $utf8)
+# Keep the options page's choices across upgrades of the same installation.
+if ((Test-Path -LiteralPath $config) -and !$PSBoundParameters.ContainsKey('Libraries')) {
+    $old = Get-Content -LiteralPath $config -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($old.origin -eq $origin -and $old.input -ceq $inputRoot -and $old.output -ceq $outputRoot) {
+        if ($old.selection) { $data.selection = @($old.selection) }
+        elseif ($old.libraries) { $data.libraries = @($old.libraries) }
+    }
+}
+[IO.File]::WriteAllText($config, ($data | ConvertTo-Json -Depth 6), $utf8)
 $data = @{name=$name; description='Differ local image lookup'; path=$binary; type='stdio'; allowed_origins=@($origin)}
-[IO.File]::WriteAllText($manifest, ($data | ConvertTo-Json), $utf8)
+[IO.File]::WriteAllText($manifest, ($data | ConvertTo-Json -Depth 6), $utf8)
 foreach ($key in $keys) {
     New-Item -Path $key -Force | Out-Null
     Set-Item -LiteralPath $key -Value $manifest

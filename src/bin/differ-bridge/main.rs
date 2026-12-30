@@ -1,4 +1,5 @@
 //! One native messaging connection owns one warm model. No listener, no web API.
+mod folders;
 mod library;
 mod verify;
 
@@ -17,17 +18,23 @@ use std::{
 
 const MAX_IMAGE: usize = 32 << 20;
 
-#[derive(Deserialize)]
+#[derive(Clone, PartialEq, Deserialize, serde::Serialize)]
 struct Config {
     origin: String,
     input: Option<PathBuf>,
     output: Option<PathBuf>,
     #[serde(default)]
     libraries: Vec<PathBuf>,
+    selection: Option<Vec<folders::Folder>>,
 }
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 enum Request {
+    Folders,
+    Pick,
+    Configure {
+        folders: Vec<folders::Folder>,
+    },
     Status,
     Refresh,
     Query {
@@ -51,22 +58,12 @@ struct Host {
 }
 
 impl Host {
-    fn new(cfg: Config) -> Result<Self> {
-        let mut libraries = Vec::new();
-        for (kind, dir) in [("output", cfg.output), ("input", cfg.input)]
-            .into_iter()
-            .filter_map(|(k, p)| p.map(|d| (k, d)))
-            .chain(cfg.libraries.into_iter().map(|p| ("library", p)))
-        {
-            ensure!(dir.is_absolute() && dir.is_dir());
-            libraries.push(Library::new(kind, dunce::canonicalize(dir)?));
-        }
-        ensure!(!libraries.is_empty());
-        Ok(Self {
-            libraries,
+    fn new(cfg: &Config) -> Self {
+        Self {
+            libraries: cfg.active(),
             model: None,
             recent: None,
-        })
+        }
     }
 
     fn handle(&mut self, req: Request) -> Result<Value> {
@@ -83,7 +80,9 @@ impl Host {
         }
         let model = self.model.as_deref().unwrap();
         match req {
-            Request::Status => unreachable!(),
+            Request::Status | Request::Folders | Request::Pick | Request::Configure { .. } => {
+                unreachable!()
+            }
             Request::Refresh => {
                 for lib in &mut self.libraries {
                     lib.refresh(model, true)?;
@@ -165,19 +164,46 @@ fn features(
     Ok(v)
 }
 
-fn serve(mut host: Host, mut reader: impl Read, mut writer: impl Write) -> Result<()> {
+fn serve(
+    path: PathBuf,
+    mut cfg: Config,
+    mut reader: impl Read,
+    mut writer: impl Write,
+) -> Result<()> {
+    let mut host = Host::new(&cfg);
     let mut header = [0u8; 4];
     while reader.read_exact(&mut header).is_ok() {
         let len = u32::from_le_bytes(header) as usize;
         ensure!((1..=46 << 20).contains(&len));
         let mut frame = vec![0; len];
         reader.read_exact(&mut frame)?;
-        // Do not send paths, filenames, raw errors or library pixels to the browser.
+        // Only the options page requests directory names. Image queries never return paths.
         let msg: Value = serde_json::from_slice(&frame)?;
         let id = msg["id"].as_u64().unwrap_or_default();
         let mut response = serde_json::from_value(msg)
             .ok()
-            .and_then(|r| host.handle(r).ok())
+            .and_then(|r| {
+                let disk: Config = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+                if disk.origin != cfg.origin {
+                    return None;
+                }
+                if disk != cfg {
+                    cfg = disk;
+                    host.libraries = cfg.active();
+                }
+                match r {
+                    Request::Folders => Some(cfg.describe()),
+                    Request::Pick => folders::pick().ok(),
+                    Request::Configure { folders } => {
+                        let reply = cfg.save(&path, folders).ok()?;
+                        if reply["status"] == "ready" {
+                            host.libraries = cfg.active();
+                        }
+                        Some(reply)
+                    }
+                    _ => host.handle(r).ok(),
+                }
+            })
             .unwrap_or_else(|| json!({"status":"unavailable"}));
         response["id"] = json!(id);
         let bytes = serde_json::to_vec(&response)?;
@@ -190,7 +216,7 @@ fn serve(mut host: Host, mut reader: impl Read, mut writer: impl Write) -> Resul
 
 fn main() -> Result<()> {
     let path = std::env::current_exe()?.with_file_name("differ-bridge.json");
-    let cfg: Config = serde_json::from_slice(&fs::read(path)?)?;
+    let cfg: Config = serde_json::from_slice(&fs::read(&path)?)?;
     ensure!(std::env::args().nth(1).as_deref() == Some(cfg.origin.as_str()));
-    serve(Host::new(cfg)?, io::stdin().lock(), io::stdout().lock())
+    serve(path, cfg, io::stdin().lock(), io::stdout().lock())
 }

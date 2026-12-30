@@ -88,6 +88,33 @@ fn native_round_trip() {
     let mut child = start();
     assert_eq!(send(&mut child, query(&bytes))["status"], "duplicate");
     assert_eq!(send(&mut child, query(&fixture(256)))["reason"], "visual");
+    let extra = base.join("extra");
+    fs::create_dir(&extra).unwrap();
+    let mut settings = start();
+    let mut folders = send(&mut settings, json!({"op":"folders"}))["folders"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(folders.len(), 2);
+    for f in &mut folders {
+        f["enabled"] = json!(false);
+    }
+    let configure = |items: &Vec<Value>| json!({"op":"configure","folders":items});
+    assert_eq!(send(&mut settings, configure(&folders))["status"], "empty");
+    folders.push(json!({"path":extra,"enabled":true}));
+    assert_eq!(send(&mut settings, configure(&folders))["status"], "ready");
+    assert_eq!(send(&mut child, query(&bytes))["status"], "missing");
+    folders.push(json!({"path":extra,"enabled":true}));
+    assert_eq!(
+        send(&mut settings, configure(&folders))["status"],
+        "duplicate"
+    );
+    folders.pop();
+    folders[0]["enabled"] = json!(true);
+    assert_eq!(send(&mut settings, configure(&folders))["status"], "ready");
+    assert_eq!(send(&mut child, query(&bytes))["status"], "duplicate");
+    drop(settings.stdin.take());
+    assert!(settings.wait().unwrap().success());
     fs::remove_file(path).unwrap();
     assert_eq!(send(&mut child, query(&bytes))["status"], "missing");
     drop(child.stdin.take());
