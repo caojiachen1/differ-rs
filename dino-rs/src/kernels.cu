@@ -225,7 +225,7 @@ extern "C" __global__ void finish(const half *x, const float *w, const float *b,
 }
 
 // Separable Lanczos3, adaptive support, renormalized edges, 8-bit intermediate.
-// Width and height are bounded by 4096; even at side 224 a filter fits 128 taps.
+// Width and height are bounded by 12288; even at side 224 a filter fits 384 taps.
 __device__ __forceinline__ float lanczos_weight(float x) {
     if (fabsf(x) < 1e-5f) return 1.f;
     if (fabsf(x) >= 3.f) return 0.f;
@@ -241,8 +241,8 @@ extern "C" __global__ void resize_vertical(const unsigned char *src, unsigned ch
     float scale=float(height)/side, support=fmaxf(1.f,scale), center=(y+.5f)*scale;
     int first=max(0,int(floorf(center-3*support)));
     int end=min(height,int(ceilf(center+3*support)));
-    __shared__ float weights[128];
-    if (i<end-first) weights[i]=lanczos_weight((i+first+.5f-center)/support);
+    __shared__ float weights[384];
+    for(int k=i;k<end-first;k+=blockDim.x) weights[k]=lanczos_weight((k+first+.5f-center)/support);
     __syncthreads();
     float sum=0.f;
     for(int k=0;k<end-first;k++) sum+=weights[k];
@@ -260,9 +260,9 @@ extern "C" __global__ void resize_horizontal(const unsigned char *temp, uchar3 *
     float scale=float(width)/side, support=fmaxf(1.f,scale), center=(x+.5f)*scale;
     int first=max(0,int(floorf(center-3*support)));
     int end=min(width,int(ceilf(center+3*support)));
-    __shared__ float weights[128];
-    if(threadIdx.x<end-first)
-        weights[threadIdx.x]=lanczos_weight((threadIdx.x+first+.5f-center)/support);
+    __shared__ float weights[384];
+    for(int k=threadIdx.x;k<end-first;k+=blockDim.x)
+        weights[k]=lanczos_weight((k+first+.5f-center)/support);
     __syncthreads();
     for(int y=threadIdx.x;y<side;y+=blockDim.x) {
         float sum=0.f,r=0.f,g=0.f,b=0.f;

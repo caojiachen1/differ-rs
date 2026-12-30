@@ -26,18 +26,28 @@ The library and matches use virtual rows with two rows of lookahead. A bounded q
 
 The desktop starts maximized with a grayscale theme and a #202020 canvas. During indexing, the progress rate counts only successfully extracted new rows. It is a smoothed recent sample. The final average divides the new row count by the entire indexing time, including scanning, cache lookup and write completion. Fully cached runs show the hit count without a throughput estimate.
 
-The Rust CUDA backend interleaves eight file-size bands within windows of 2,048 cache misses. Workers pull jobs dynamically. Completed RGB images enter a bounded queue and batches can cross window boundaries. The service restores scan order and skips unreadable files. The default model input remains 256 px with a batch size of 48.
+When the model loads, the Rust CUDA backend creates up to 16 worker nvJPEG states and four shared states for larger jobs, runs the decode and Lanczos3 kernels on a generated frame and retains the states and scratch allocations across scans. This adds model-load time and reserves GPU memory until the model is dropped. Scratch buffers grow on demand. CUDA synchronization blocks waiting threads to leave more CPU time for decoding. Set DIFFER_NO_NVJPEG=1 before starting the app to use CPU image decoding.
 
-For larger JPEGs the engine uses a separate CUDA stream per active decoder and the CUDA Toolkit 13 nvJPEG hybrid backend. The two-pass Lanczos3 resize stays on the GPU. Smaller JPEGs, unsupported inputs and other formats use Rust decoding and resampling. Windows loads nvjpeg64_13.dll from the CUDA_PATH bin/x64 directory when available. Set DIFFER_NO_NVJPEG=1 to force Rust decoding. The two decoders can differ in rounding and chroma upsampling. The model and feature-cache format are unchanged.
+For a new database the writer creates the schema concurrently with extraction. Short jobs fill the first graph. The scheduler then distributes size bands across all remaining cache misses, alternating the direction of adjacent bands. This spreads expensive work across the scan even when directory enumeration groups the largest files together. The application restores file order before returning results. RGB and RGBA PNGs reuse Rust decoder scratch space. The default model input is still 256 px with a batch size of 48.
 
-For a read-only benchmark of an existing folder, run the following from the workspace root. Only aggregate counts and timings are printed. Each pass writes to a fresh temporary database. Timings report directory enumeration separately and include the temporary SQLite writes in extraction throughput.
+Eligible JPEGs use the CUDA Toolkit 13 nvJPEG hybrid backend with two-pass Lanczos3 resizing on the GPU. The GPU path accepts one or three components, dimensions up to 12,288 per axis and at most 192 MiB of decoded RGB. Outputs larger than 36 MiB use the four shared decoder streams to limit peak allocations. Other formats and unsupported JPEGs use Rust decoding and resampling. Windows loads nvjpeg64_13.dll from the CUDA_PATH bin/x64 directory when available. Set DIFFER_NO_NVJPEG=1 to force Rust decoding. The two decoders can differ in rounding and chroma upsampling. The model and feature-cache format are unchanged.
+
+For a read-only benchmark of an existing folder, run the following from the workspace root. Only aggregate counts and timings are printed. Each pass writes to a fresh temporary database. The benchmark reports model loading separately. new_ips includes the temporary SQLite writes, total_ips also includes enumeration. The first progress event measures one complete model batch. Later segment rates use fresh row counts over each interval. The rolling_ips column reports the same smoothed sample as the desktop status bar.
 
 ```powershell
 cargo build --release --locked -p differ --example folder_bench
 target\release\examples\folder_bench.exe D:\photos 4096 3
 ```
 
-On an RTX 5080 and Ryzen 7 9800X3D, five alternating runs of the previous streaming build and the hybrid build processed 2,000 files each with zero hits and zero skips. Median extraction throughput rose from 890.5 to 1,160.4 images/s (+30.3%). The five hybrid runs ranged from 1,142.7 to 1,222.2 images/s. The first progress event took 162–189 ms including cache setup and decoder initialization. These are headless, model-loaded measurements with OS file caching allowed. The window benchmark below uses synthetic inputs.
+Historical results before whole-folder scheduling and large JPEG support. On an RTX 5080 and Ryzen 7 9800X3D, five alternating headless runs per build processed 2,000 files per pass with zero hits and zero skips. The baseline used commit 506bb02 with the same timing instrumentation. OS caching was allowed. The first batch is scheduled from small files, so its rate does not represent the whole scan.
+
+| Median | Previous | Prewarmed |
+|---|---:|---:|
+| Model load | 580.3 ms | 780.0 ms |
+| First 48 after enumeration | 164.2 ms | 35.4 ms |
+| Whole scan including enumeration and writes | 1,109.9/s | 1,325.1/s |
+
+The prewarmed build ranged from 1,211.5 to 1,377.0/s during this comparison. Subsequent scans without reloading the model returned the first batch in 23.5–35.5 ms in two additional runs of six and five scans, excluding the first scan of each process. Sustained 1,500/s was not established. The desktop benchmark below uses synthetic inputs.
 
 ## Desktop benchmark
 

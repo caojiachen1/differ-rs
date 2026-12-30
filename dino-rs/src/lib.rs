@@ -17,6 +17,7 @@ type Buf = CudaSlice<f16>;
 
 pub struct Dino {
     graph: Option<CudaGraph>,
+    decoders: Vec<Option<nvjpeg::Jpeg>>,
     module: Arc<CudaModule>,
     blas: CudaBlasLT,
     stream: Arc<CudaStream>,
@@ -67,6 +68,8 @@ impl Dino {
             "unsupported input or batch"
         );
         let ctx = CudaContext::new(0)?;
+        // Leave the CPU available for image decoders while streams complete.
+        ctx.set_blocking_synchronize()?;
         ensure!(ctx.compute_capability()?.0 >= 8, "requires SM80 or later");
         let stream = ctx.new_stream()?;
         // SAFETY: the inference stream owns the graph. JPEG workers synchronize
@@ -91,6 +94,7 @@ impl Dino {
         let n = batch * ((side / 16).pow(2) + 5) * H;
         let mut engine = Self {
             graph: None,
+            decoders: Vec::new(),
             module,
             blas,
             w,
@@ -115,6 +119,7 @@ impl Dino {
         result?;
         engine.graph = Some(capture?.context("empty CUDA graph")?);
         engine.replay(1)?;
+        engine.decoders = nvjpeg::warm_pool(&ctx, &engine.module, side);
         Ok(engine)
     }
 

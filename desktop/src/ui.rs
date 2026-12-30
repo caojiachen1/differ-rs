@@ -108,7 +108,7 @@ impl Differ {
             .px_5()
             .h(px(64.))
             .flex_none()
-            .bg(rgb(PANE))
+            .bg(rgb(BG))
             .border_b_1()
             .border_color(rgb(LINE))
             .child(

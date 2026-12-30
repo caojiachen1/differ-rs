@@ -14,7 +14,9 @@ fn main() -> Result<(), String> {
         .unwrap_or(4096usize);
     let rounds = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1usize);
     let kind = args.get(4).map(String::as_str).unwrap_or("rust-cuda");
+    let load = Instant::now();
     let model = create_backend(kind, &resolve_model_path(kind, None)?)?;
+    println!("model_ms={:.1}", load.elapsed().as_secs_f64() * 1000.);
     for _ in 0..rounds {
         let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
         let t = Instant::now();
@@ -28,31 +30,38 @@ fn main() -> Result<(), String> {
         let n = entries.len();
         let start = Instant::now();
         let mut last = 0;
+        let mut last_time = 0.;
         let (items, hits, misses) = similarity_service::extract_entries_with_progress(
             model.as_ref(),
             tmp.path().to_str().unwrap(),
             entries,
             |p| {
-                if p.cache_misses > 0 && (last == 0 || p.processed - last >= 1024) {
+                if p.cache_misses > 0
+                    && (last == 0 || p.cache_misses - last >= 340 || p.processed == p.total)
+                {
+                    let now = start.elapsed().as_secs_f64();
                     println!(
-                        "done={} rolling_ips={:.0} elapsed_ms={:.1}",
+                        "done={} segment_ips={:.0} elapsed_ms={:.1} rolling_ips={:.0}",
                         p.processed,
-                        p.images_per_second,
-                        start.elapsed().as_secs_f64() * 1000.
+                        (p.cache_misses - last) as f64 / (now - last_time),
+                        now * 1000.,
+                        p.images_per_second
                     );
-                    last = p.processed;
+                    last_time = now;
+                    last = p.cache_misses;
                 }
             },
         )
         .map_err(|_| "extraction failed")?;
         let secs = start.elapsed().as_secs_f64();
         println!(
-            "success={} skipped={} hits={} seconds={:.3} new_ips={:.1}",
+            "success={} skipped={} hits={} seconds={:.3} new_ips={:.1} total_ips={:.1}",
             items.len(),
             n - items.len(),
             hits,
             secs,
-            misses as f64 / secs
+            misses as f64 / secs,
+            misses as f64 / t.elapsed().as_secs_f64()
         );
     }
     Ok(())

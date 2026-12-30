@@ -228,7 +228,10 @@ fn resolve_cache_only(
         format!("Loading DINOv3 features: 0/{} images", total),
     ));
 
-    let map = {
+    // On first use the writer can create the schema while decoders run.
+    let map = if matches!(std::path::Path::new(folder_path).join(cache_service::CACHE_DB_NAME).try_exists(), Ok(false)) {
+        Default::default()
+    } else {
         let conn = cache_service::open_cache(folder_path)?;
         cache_service::load_all_features(&conn, expected_len)?
     };
@@ -247,6 +250,71 @@ fn resolve_cache_only(
 
     items.sort_by(|a, b| a.0.file_name.cmp(&b.0.file_name));
     Ok(FolderFeatures { items, misses, cache_hits })
+}
+
+fn extraction_order(entries: &[ImageEntry], batch_size: Option<usize>) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    if let Some(batch) = batch_size {
+        // Distribute each size band across the whole stream. Alternating the
+        // direction pairs heavy and light ranks instead of draining slow jobs
+        // at the start of every directory or chunk.
+        order.sort_unstable_by_key(|&i| std::cmp::Reverse(entries[i].file_size));
+        let lead = batch.saturating_add(16).min(order.len() / 8);
+        order.rotate_right(lead);
+        let jobs = &mut order[lead..];
+        let groups = jobs.len().div_ceil(96).max(1);
+        let mut ranked = jobs.to_vec();
+        for stripe in ranked.chunks_mut(groups).skip(1).step_by(2) {
+            stripe.reverse();
+        }
+        // Interleave the top size band again to avoid clumping outliers.
+        // Leave some headroom at startup and keep the longest jobs off the tail.
+        if groups >= 8 {
+            let stride = groups.div_ceil(8);
+            let spread = (0..stride)
+                .flat_map(|offset| jobs[..groups].iter().skip(offset).step_by(stride));
+            for (slot, &index) in ranked[..groups].iter_mut().zip(spread) {
+                *slot = index;
+            }
+            ranked[..groups].rotate_right(groups / 16);
+        }
+        let mut slots = jobs.iter_mut();
+        for offset in 0..groups {
+            for &index in ranked.iter().skip(offset).step_by(groups) {
+                *slots.next().unwrap() = index;
+            }
+        }
+    }
+    order
+}
+
+#[cfg(test)]
+#[test]
+fn streaming_schedule_preserves_all_indices() {
+    for count in [0, 1, 7, 48, 503, 505, 2047, 2048, 2049, 4119, 14241] {
+        let inputs: Vec<_> = (0..count).map(|i| ImageEntry {
+            file_size: ((i * 17) % 103) as u64, path: String::new(), file_name: String::new(),
+            modified: 0, thumbnail: None,
+        }).collect();
+        let mut order = extraction_order(&inputs, Some(48));
+        order.sort_unstable();
+        assert_eq!(order, (0..count).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn streaming_schedule_spreads_an_expensive_prefix_across_the_folder() {
+    let inputs: Vec<_> = (0..12288).map(|i| ImageEntry {
+        file_size: if i < 2048 { 1_000_000 } else { 1000 },
+        path: String::new(), file_name: String::new(), modified: 0, thumbnail: None,
+    }).collect();
+    let order = extraction_order(&inputs, Some(48));
+    for window in order.chunks(2048) {
+        let heavy = window.iter().filter(|&&i| i < 2048).count();
+        assert!((300..=380).contains(&heavy), "{heavy} jobs");
+    }
+    assert!(extraction_order(&inputs, None).into_iter().eq(0..inputs.len()));
 }
 
 /// Extract features for the given cache misses with the backend pipeline.
@@ -291,23 +359,8 @@ fn extract_misses_with_backend(
 
     // Stream directly to capable backends. Indexed slots restore scan order
     // even when decode times vary by orders of magnitude across a folder.
-    // Stripe sizes across workers within a bounded window. Each stripe
-    // schedules large files first, without front-loading all slow decodes.
     let batch_size = backend.stream_batch_size();
-    let mut order: Vec<usize> = (0..misses.len()).collect();
-    if batch_size.is_some() {
-        for window in order.chunks_mut(2048) {
-            window.sort_unstable_by_key(|&i| std::cmp::Reverse(misses[i].file_size));
-            let sorted = window.to_vec();
-            let band = window.len().div_ceil(8);
-            let mut slots = window.iter_mut();
-            for offset in 0..band {
-                for &index in sorted.iter().skip(offset).step_by(band) {
-                    *slots.next().unwrap() = index;
-                }
-            }
-        }
-    }
+    let order = extraction_order(&misses, batch_size);
     let paths: Vec<_> = order.iter().map(|&i| misses[i].path.as_str()).collect();
     let mut rows = Vec::new();
     let mut writes = Vec::new();
@@ -332,7 +385,9 @@ fn extract_misses_with_backend(
             Err(e) => log::warn!("Skipping unreadable input at index {}: {}", index, e),
         }
         // Sample complete groups, not the first row of a freshly returned batch.
-        if (cache_misses.is_multiple_of(batch_size.unwrap_or(1)) && last_event.elapsed().as_millis() >= 100)
+        let group = batch_size.unwrap_or(1).max(1);
+        if (cache_misses.is_multiple_of(group)
+            && (cache_misses == group || last_event.elapsed().as_millis() >= 100))
             || processed == total
         {
             let (ips, elapsed) = tracker.update(cache_misses);

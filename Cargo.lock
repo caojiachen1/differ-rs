@@ -1783,6 +1783,7 @@ version = "0.2.0"
 dependencies = [
  "async-channel 2.5.0",
  "differ-tauri",
+ "embed-resource",
  "env_logger",
  "gpui",
  "image",
@@ -1856,6 +1857,7 @@ dependencies = [
  "half",
  "image",
  "libloading 0.8.9",
+ "png 0.18.1",
  "rayon",
  "zune-jpeg",
 ]

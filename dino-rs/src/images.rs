@@ -19,9 +19,7 @@ enum Pixels {
 struct Decoder {
     pixels: Vec<u8>,
     resizer: Resizer,
-
     gpu: Option<nvjpeg::Jpeg>,
-    init: Option<Arc<CudaContext>>,
     module: Option<Arc<CudaModule>>,
 }
 
@@ -29,23 +27,17 @@ impl Decoder {
     // Borrow the encoded stream directly, and keep one full-size RGB allocation
     // per worker during a call. Unusual color spaces use the generic decoder.
     fn jpeg(&mut self, data: &[u8], side: usize) -> Option<Pixels> {
+        if let (Some(gpu), Some(module)) = (&mut self.gpu, &self.module) {
+            if let Ok(rgb) = gpu.resize(module, side, data) {
+                return Some(Pixels::Device(rgb));
+            }
+        }
         let mut decoder = JpegDecoder::new(ZCursor::new(data));
         decoder.decode_headers().ok()?;
         let (w, h) = decoder.dimensions()?;
         let len = decoder.output_buffer_size()?;
         if decoder.output_colorspace() != Some(ColorSpace::RGB) || len > 64 * 1024 * 1024 {
             return None;
-        }
-        // Small JPEGs are cheaper to decode inline than to submit to CUDA.
-        if w * h >= 384 * 1024 && w <= 4096 && h <= 4096 {
-            if let Some(ctx) = self.init.take() {
-                self.gpu = nvjpeg::Jpeg::new(&ctx).ok();
-            }
-            if let (Some(gpu), Some(module)) = (&mut self.gpu, &self.module) {
-                if let Ok(rgb) = gpu.resize(module, side, data) {
-                    return Some(Pixels::Device(rgb));
-                }
-            }
         }
         if self.pixels.len() < len {
             self.pixels.resize(len, 0);
@@ -61,9 +53,54 @@ impl Decoder {
         .ok()
     }
 
+    // Reuse the full-size decode buffer. Filter RGBA channels independently
+    // and strip alpha only after downsampling, matching into_rgb8 semantics.
+    fn png(&mut self, data: &[u8], side: u32) -> Option<Pixels> {
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
+        decoder.set_ignore_text_chunk(true);
+        decoder.set_ignore_iccp_chunk(true);
+        let mut reader = decoder.read_info().ok()?;
+        let info = reader.info();
+        if info.bit_depth != png::BitDepth::Eight
+            || !matches!(info.color_type, png::ColorType::Rgb | png::ColorType::Rgba)
+            || info.animation_control.is_some()
+        {
+            return None;
+        }
+        let len = reader.output_buffer_size()?;
+        if len > 64 << 20 {
+            return None;
+        }
+        if self.pixels.len() < len {
+            self.pixels.resize(len, 0);
+        }
+        let pixels = &mut self.pixels[..len];
+        let output = reader.next_frame(pixels).ok()?;
+        let (w, h) = (output.width, output.height);
+        if output.color_type == png::ColorType::Rgb {
+            return resize_rgb(&mut self.resizer, w, h, pixels, side).ok();
+        }
+        let src = fast_image_resize::images::ImageRef::new(w, h, pixels, PixelType::U8x4).ok()?;
+        let mut dst = Image::new(side, side, PixelType::U8x4);
+        let opts = ResizeOptions::new()
+            .resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3))
+            .use_alpha(false);
+        self.resizer.resize(&src, &mut dst, Some(&opts)).ok()?;
+        let mut rgb = Vec::with_capacity((side * side * 3) as usize);
+        for pixel in dst.buffer().chunks_exact(4) {
+            rgb.extend_from_slice(&pixel[..3]);
+        }
+        Some(Pixels::Host(rgb))
+    }
+
     fn resize(&mut self, data: &[u8], side: u32) -> Result<Pixels> {
         if data.starts_with(&[0xff, 0xd8]) {
             if let Some(rgb) = self.jpeg(data, side as usize) {
+                return Ok(rgb);
+            }
+        }
+        if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+            if let Some(rgb) = self.png(data, side) {
                 return Ok(rgb);
             }
         }
@@ -137,22 +174,22 @@ impl Dino {
         let (batch, side) = (self.batch, self.side);
         let (tx, rx) = sync_channel(batch);
         let next = AtomicUsize::new(0);
-        let workers = rayon::current_num_threads().min(count);
-        let enable_jpeg = std::env::var_os("DIFFER_NO_NVJPEG").is_none();
-        std::thread::scope(|scope| {
+        let mut pool = std::mem::take(&mut self.decoders);
+        let workers = pool.len().min(count);
+        let result = std::thread::scope(|scope| {
             // The caller owns inference and invokes the progress callback. Closing
             // the receiver before joining the producers also handles early errors.
             let next = &next;
             let read = &read;
-            let ctx = self.stream.context().clone();
+            let slots = &mut pool[..workers];
             let module = self.module.clone();
             let producer = scope.spawn(move || {
-                (0..workers).into_par_iter().for_each(|_| {
-                    let mut decoder = Decoder::default();
-                    if enable_jpeg {
-                        decoder.init = Some(ctx.clone());
-                        decoder.module = Some(module.clone());
-                    }
+                slots.par_iter_mut().for_each(|slot| {
+                    let mut decoder = Decoder {
+                        gpu: slot.take(),
+                        module: Some(module.clone()),
+                        ..Default::default()
+                    };
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         if i >= count {
@@ -162,6 +199,7 @@ impl Dino {
                             break;
                         }
                     }
+                    *slot = decoder.gpu;
                 });
             });
             let mut pending = Vec::with_capacity(batch);
@@ -183,7 +221,9 @@ impl Dino {
                 .map_err(|_| anyhow::anyhow!("image worker panicked"))?;
 
             Ok(())
-        })
+        });
+        self.decoders = pool;
+        result
     }
 
     fn run_batch(
@@ -230,6 +270,72 @@ mod tests {
     use super::*;
     use image::{ImageFormat, Rgb, RgbImage};
     use std::io::Cursor;
+
+    #[test]
+    fn reusable_png_scratch_matches_rgb_conversion() -> Result<()> {
+        let mut decoder = Decoder::default();
+        for (w, h) in [(773, 419), (36, 23), (256, 256), (511, 481)] {
+            let rgba = image::RgbaImage::from_fn(w, h, |x, y| {
+                image::Rgba([x as u8, y as u8, (x ^ y) as u8, (x + y) as u8])
+            });
+            let mut buf = Cursor::new(Vec::new());
+            rgba.write_to(&mut buf, ImageFormat::Png)?;
+            let Pixels::Host(actual) = decoder.png(buf.get_ref(), 256).unwrap() else {
+                unreachable!()
+            };
+            let rgb = image::load_from_memory(buf.get_ref())?.into_rgb8();
+            let Pixels::Host(expected) = resize_rgb(&mut Resizer::new(), w, h, rgb.as_raw(), 256)?
+            else {
+                unreachable!()
+            };
+            assert!(actual == expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA 13 nvJPEG, SM80+ and local weights"]
+    fn wide_tall_and_shared_large_jpeg_match_cpu() -> Result<()> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../models/dinov3_vits16.bin");
+        let mut model = Dino::load(&path, 224, 2)?;
+        let jpeg = model
+            .decoders
+            .iter_mut()
+            .flatten()
+            .next()
+            .context("nvJPEG")?;
+        // Exercise >256 filter taps in both axes and route one decode
+        // through the shared pool (>36 MiB RGB). No external image files.
+        for (w, h) in [(12288, 91), (93, 12288), (4097, 3072), (123, 91)] {
+            let image = image::GrayImage::from_fn(w, h, |x, y| {
+                image::Luma([((x / 4 + y / 5) % 251) as u8])
+            });
+            let mut encoded = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new(&mut encoded).encode(
+                image.as_raw(),
+                w,
+                h,
+                image::ExtendedColorType::L8,
+            )?;
+            let rgb = image::load_from_memory(&encoded)?.into_rgb8();
+            let Pixels::Host(reference) = resize_rgb(&mut Resizer::new(), w, h, rgb.as_raw(), 224)?
+            else {
+                unreachable!()
+            };
+            let device = jpeg.resize(&model.module, 224, &encoded)?;
+            let actual = model.stream.clone_dtoh(&device)?;
+            model.stream.synchronize()?;
+            assert_eq!(actual.len(), reference.len());
+            let mae = actual
+                .iter()
+                .zip(&reference)
+                .map(|(x, y)| x.abs_diff(*y) as f64)
+                .sum::<f64>()
+                / actual.len() as f64;
+            assert!(mae < 1.0, "mean RGB error {mae}");
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires CUDA 13 nvJPEG, SM80+ and local weights"]
@@ -289,7 +395,14 @@ mod tests {
             images.push(data);
         }
         let encoded = images.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let loaded = model.decoders.iter().flatten().count();
+        assert!(loaded > 0);
+        let mut broken = encoded.clone();
+        broken.insert(1, b"invalid");
+        assert!(model.infer_images(&broken).is_err());
         let actual = model.infer_images(&encoded)?;
+        assert_eq!(loaded, model.decoders.iter().flatten().count());
+        assert_eq!(model.infer_images(&encoded)?.len(), actual.len());
         assert_eq!(actual.len(), reference.len());
         let dot = |a: &[f32], b: &[f32]| {
             a.iter()
