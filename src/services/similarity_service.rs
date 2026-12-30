@@ -651,8 +651,16 @@ pub fn extract_query(
     image_path: &str,
 ) -> Result<Vec<f32>, String> {
     let bytes = image_service::load_image_bytes(image_path)?;
+    extract_query_bytes(backend, &bytes)
+}
+
+/// Browser queries stay in memory and never create temporary image files.
+pub fn extract_query_bytes(
+    backend: &dyn InferenceBackend,
+    bytes: &[u8],
+) -> Result<Vec<f32>, String> {
     let extracted = backend
-        .extract_features(&bytes)
+        .extract_features(bytes)
         .map_err(|e| format!("Failed to extract source features: {}", e))?;
     let mut features = apply_feature_mode(extracted, backend.model_info().config.hidden_size);
     l2_normalize(&mut features);

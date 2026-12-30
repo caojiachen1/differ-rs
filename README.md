@@ -113,3 +113,20 @@ Historical baseline before continuous folder streaming and maximized startup. Th
 | Warm search median, 20 queries per run | 0.757 ms |
 
 All 32 exact copies were found. The indexing speedup is specific to these generated images, and large or progressive JPEG files can behave differently. The benchmark drives a real GPUI window. See [dino-rs](dino-rs/README.md) for engine internals, CUDA kernels and reproducible throughput benchmarks.
+
+## img2comfy 本地查重（Windows）
+
+在仓库根目录执行以下命令。将示例路径换成本机目录，保留 `models/dinov3_vits16.bin`。
+
+```powershell
+cargo build --release --locked --bin differ-bridge
+.\scripts\install-bridge.ps1 -ComfyRoot 'D:\ComfyUI' -ExtensionPath 'D:\Codebase\img2comfy'
+```
+
+- 脚本把独立的 Rust 主机、配置和 Native Messaging 清单放在 `%LOCALAPPDATA%\Differ\img2comfy`，仅向当前用户的 Chrome 和 Edge 注册指定扩展。解包扩展按路径计算 ID。如设置页显示的 ID 不一致，用 `-ExtensionId` 传入该 ID 重新安装。安装前请断开旧连接。
+- 默认递归查询 ComfyUI 的 input 和 output。安装时可用 `-Libraries @('E:\Photos','F:\References')` 加入其他可写图库。只指定允许建立 Differ 特征缓存的本机目录。浏览器请求无法指定新的图库根目录。
+- 重载扩展，刷新网页。设置里的「检查连接」不读取图片。「刷新图库索引」会扫描图库并补齐缺失特征。第一次查图也会执行这一步，耗时取决于已有缓存和图库大小。浏览器连接空闲 10 分钟后释放独立的 CUDA 模型。与桌面端共享磁盘缓存，分开占用显存。
+- 上传后校验实际保存文件的目录、文件名和 SHA-256，写入同一份 SQLite 特征缓存。新向量先在内存中参与查询，达到 256 个增量条目或距上次刷新 120 秒后，下次查询会合并索引并重新扫描。手动放入的图片可以用「刷新图库索引」立即加入。
+- 查询在内存中处理，单张上限 32 MiB。逐字节相同的文件直接匹配。其余图片使用 DINOv3 检索候选，结合微博 PID、比例、梯度哈希和缩略图像素差复核。仅相似时返回疑似。重编码、裁剪、水印和动画可能影响结果。浏览器只接收状态和分数，不接收本地路径和图片。
+- 运行 `.\scripts\install-bridge.ps1 -Uninstall` 可移除桥接程序及其注册，已有图库和特征缓存会保留。
+- `cargo test --release --locked --test bridge -- --ignored` 通过独立临时目录和合成图验证协议、索引与重启行为，需要 CUDA 和本地模型。

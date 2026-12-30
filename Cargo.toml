@@ -2,6 +2,7 @@
 name = "differ"
 version = "0.2.0"
 edition = "2024"
+default-run = "differ"
 
 [dependencies]
 dino-rs = { path = "dino-rs" }
@@ -23,6 +24,9 @@ gemm = "0.18"
 rusqlite = { version = "0.32", features = ["bundled"] }
 walkdir = "2"
 base64 = "0.22"
+serde_json = "1"
+sha2 = "0.10"
+dunce = "1"
 
 [dev-dependencies]
 tempfile = "3"
