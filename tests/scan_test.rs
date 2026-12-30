@@ -1,19 +1,22 @@
 //! Scan-folder performance smoke test against a large real image folder.
-//! Skipped when the folder does not exist.
+//! Set DIFFER_SCAN_TEST_DIR to an image folder to run it; skipped otherwise.
 
 use differ::services::image_service;
 use std::time::Instant;
 
 #[test]
 fn test_scan_folder_speed() {
-    let folder = "D:/ComfyUI/ComfyUI/output";
-    if !std::path::Path::new(folder).exists() {
+    let Ok(folder) = std::env::var("DIFFER_SCAN_TEST_DIR") else {
+        eprintln!("SKIP: DIFFER_SCAN_TEST_DIR is not set");
+        return;
+    };
+    if !std::path::Path::new(&folder).exists() {
         eprintln!("SKIP: {} not available", folder);
         return;
     }
 
     let t = Instant::now();
-    let entries = image_service::scan_folder(folder, true).unwrap();
+    let entries = image_service::scan_folder(&folder, true).unwrap();
     let elapsed = t.elapsed();
 
     let with_thumbs = entries.iter().filter(|e| e.thumbnail.is_some()).count();
