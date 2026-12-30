@@ -1,7 +1,7 @@
 //! Scan-folder performance smoke test against a large real image folder.
 //! Skipped when the folder does not exist.
 
-use differ_core::services::image_service;
+use differ::services::image_service;
 use std::time::Instant;
 
 #[test]

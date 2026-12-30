@@ -1,5 +1,5 @@
 //! Shared thumbnail atlas inputs. Newer viewports supersede old work.
-use differ_core::services::image_service::decode_for_display;
+use differ::services::image_service::decode_for_display;
 use gpui::{App, RenderImage};
 use std::{
     collections::{HashMap, VecDeque},

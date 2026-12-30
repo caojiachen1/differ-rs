@@ -1,6 +1,6 @@
 # Differ Desktop
 
-Native Rust GPUI desktop application for local image similarity search. The root package is the GPUI app; it calls the shared Rust services in `core` directly, and DINOv3 inference runs on the in-tree Rust CUDA engine in [dino-rs](dino-rs/README.md). No web view, Node toolchain or GGML dependency is involved. Windows graphics, CUDA and SQLite use native system or low-level libraries.
+Native Rust GPUI desktop application for local image similarity search. The package builds the GPUI app (`src/main.rs`) and its service library (`src/lib.rs`) together, and DINOv3 inference runs on the in-tree Rust CUDA engine in [dino-rs](dino-rs/README.md). No web view, Node toolchain or GGML dependency is involved. Windows graphics, CUDA and SQLite use native system or low-level libraries.
 
 ## Windows quick start
 

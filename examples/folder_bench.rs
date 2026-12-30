@@ -1,7 +1,7 @@
 //! Read-only folder timing. Feature writes go to a fresh temporary database.
 //! Usage: folder_bench <folder> [limit] [rounds]
-use differ_core::{
-    commands::inference::{create_backend, resolve_model_path},
+use differ::{
+    model::{create_backend, resolve_model_path},
     services::{image_service, similarity_service},
 };
 use std::time::Instant;
@@ -69,7 +69,7 @@ fn main() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use differ_core::services::similarity_service::extract_features_for_folder_with_progress;
+    use differ::services::similarity_service::extract_features_for_folder_with_progress;
 
     #[test]
     #[ignore = "requires local ViT-S/16 weights and CUDA"]

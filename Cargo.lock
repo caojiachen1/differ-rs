@@ -1152,24 +1152,15 @@ dependencies = [
 name = "differ"
 version = "0.2.0"
 dependencies = [
- "async-channel 2.5.0",
- "differ-core",
- "embed-resource",
- "env_logger",
- "gpui",
- "image",
- "tempfile",
-]
-
-[[package]]
-name = "differ-core"
-version = "0.1.0"
-dependencies = [
  "anyhow",
+ "async-channel 2.5.0",
  "base64",
  "dino-rs",
+ "embed-resource",
+ "env_logger",
  "fast_image_resize",
  "gemm",
+ "gpui",
  "image",
  "log",
  "rayon",

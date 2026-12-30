@@ -4,11 +4,22 @@ version = "0.2.0"
 edition = "2024"
 
 [dependencies]
-differ-core = { path = "core" }
+dino-rs = { path = "dino-rs" }
 gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
+serde = { workspace = true }
+anyhow = { workspace = true }
+log = { workspace = true }
 image = { workspace = true }
-async-channel = "2"
 env_logger = { workspace = true }
+fast_image_resize = "6"
+rayon = { workspace = true }
+async-channel = "2"
+# SIMD GEMM kernels (hand-written AVX/NEON) for the folder-compare pairwise
+# step; plain Rust float-sum loops don't auto-vectorize without fast-math.
+gemm = "0.18"
+rusqlite = { version = "0.32", features = ["bundled"] }
+walkdir = "2"
+base64 = "0.22"
 
 [dev-dependencies]
 tempfile = "3"
@@ -17,7 +28,7 @@ tempfile = "3"
 embed-resource = "3"
 
 [workspace]
-members = ["core", "dino-rs"]
+members = ["dino-rs"]
 resolver = "2"
 
 [workspace.dependencies]
