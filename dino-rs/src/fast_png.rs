@@ -1,10 +1,23 @@
 //! Non-interlaced, 8-bit RGB(A) PNGs. The png reader validates the header.
 //! Fall back to it for any unsupported or malformed stream.
+#[cfg(target_arch = "x86_64")]
+mod scaled;
+
+#[cfg(target_arch = "x86_64")]
+pub(super) enum Scaled<'a> {
+    /// Vertically reduced rows still require horizontal resampling.
+    Rows(&'a [u8]),
+    /// Both axes have been resampled.
+    Rgb(Vec<u8>),
+}
+
 #[derive(Default)]
 pub(super) struct Scratch {
     compressed: Vec<u8>,
     inflater: Option<Box<sirocco::inflate::Decoder>>,
     filtered: Vec<u8>,
+    #[cfg(target_arch = "x86_64")]
+    scale: scaled::Scale,
 }
 
 impl Scratch {
@@ -33,6 +46,7 @@ impl Scratch {
         {
             return None;
         }
+        let timer = super::profile::now();
         let compressed = idat(data, &mut self.compressed)?;
         let n = dst.len() + height;
         if self.filtered.len() < n {
@@ -49,12 +63,15 @@ impl Scratch {
         if !result.done || result.output.len() != n || result.consumed != compressed.len() {
             return None;
         }
+        super::profile::add(timer, |t| &mut t.inflate);
+        let timer = super::profile::now();
         let lines = result.output;
         if channels == 3 {
             reconstruct::<3>(lines, row, dst)?;
         } else {
             reconstruct::<4>(lines, row, dst)?;
         }
+        super::profile::add(timer, |t| &mut t.filter);
         Some(())
     }
 }
@@ -100,6 +117,14 @@ fn idat<'a>(data: &'a [u8], scratch: &'a mut Vec<u8>) -> Option<&'a [u8]> {
 }
 
 fn reconstruct<const C: usize>(lines: &[u8], row: usize, dst: &mut [u8]) -> Option<()> {
+    reconstruct_after::<C>(lines, row, dst, &[])
+}
+fn reconstruct_after<'a, const C: usize>(
+    lines: &[u8],
+    row: usize,
+    dst: &'a mut [u8],
+    mut above: &'a [u8],
+) -> Option<()> {
     if !matches!(C, 3 | 4)
         || row == 0
         || !row.is_multiple_of(C)
@@ -108,7 +133,9 @@ fn reconstruct<const C: usize>(lines: &[u8], row: usize, dst: &mut [u8]) -> Opti
     {
         return None;
     }
-    let mut above: &[u8] = &[];
+    if !above.is_empty() && above.len() != row {
+        return None;
+    }
     let mut dst = dst;
     let mut lines = lines;
     while !lines.is_empty() {
@@ -425,7 +452,7 @@ mod stream_tests {
     use super::*;
     use std::io::Cursor;
 
-    fn chunk(tag: &[u8; 4], body: &[u8], out: &mut Vec<u8>) {
+    pub(super) fn chunk(tag: &[u8; 4], body: &[u8], out: &mut Vec<u8>) {
         out.extend_from_slice(&(body.len() as u32).to_be_bytes());
         let start = out.len();
         out.extend_from_slice(tag);

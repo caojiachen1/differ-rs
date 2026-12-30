@@ -260,6 +260,7 @@ impl Dino {
 mod fast_png;
 mod images;
 mod nvjpeg;
+mod profile;
 
 // SAFETY: cudarc graphs require serialized access. The graph is private,
 // all launches require &mut self, and each call binds the CUDA context on

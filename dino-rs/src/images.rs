@@ -72,34 +72,36 @@ impl Decoder {
         if len > 64 << 20 {
             return None;
         }
+        let (w, h) = (info.width, info.height);
+        let rgb = info.color_type == png::ColorType::Rgb;
+        #[cfg(target_arch = "x86_64")]
+        if side == 256 {
+            if let Some(scaled) = self.png_scratch.scaled(data, info) {
+                return match scaled {
+                    fast_png::Scaled::Rgb(out) => Some(Pixels::Host(out)),
+                    fast_png::Scaled::Rows(rows) => {
+                        resize_png(&mut self.resizer, w, side, rows, side, rgb)
+                    }
+                };
+            }
+        }
         if self.pixels.len() < len {
             self.pixels.resize(len, 0);
         }
         let pixels = &mut self.pixels[..len];
-        let (w, h) = (info.width, info.height);
-        let rgb = info.color_type == png::ColorType::Rgb;
+
         if self.png_scratch.decode(data, info, pixels).is_none() {
             reader.next_frame(pixels).ok()?;
         }
-        if rgb {
-            return resize_rgb(&mut self.resizer, w, h, pixels, side).ok();
-        }
-        let src = fast_image_resize::images::ImageRef::new(w, h, pixels, PixelType::U8x4).ok()?;
-        let mut dst = Image::new(side, side, PixelType::U8x4);
-        let opts = ResizeOptions::new()
-            .resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3))
-            .use_alpha(false);
-        self.resizer.resize(&src, &mut dst, Some(&opts)).ok()?;
-        let mut rgb = Vec::with_capacity((side * side * 3) as usize);
-        for pixel in dst.buffer().chunks_exact(4) {
-            rgb.extend_from_slice(&pixel[..3]);
-        }
-        Some(Pixels::Host(rgb))
+        resize_png(&mut self.resizer, w, h, pixels, side, rgb)
     }
 
     fn resize(&mut self, data: &[u8], side: u32) -> Result<Pixels> {
         if data.starts_with(&[0xff, 0xd8]) {
-            if let Some(rgb) = self.jpeg(data, side as usize) {
+            let timer = profile::now();
+            let decoded = self.jpeg(data, side as usize);
+            profile::add(timer, |t| &mut t.jpeg);
+            if let Some(rgb) = decoded {
                 return Ok(rgb);
             }
         }
@@ -108,6 +110,7 @@ impl Decoder {
                 return Ok(rgb);
             }
         }
+        let timer = profile::now();
         if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
             use image::ImageDecoder;
             let webp = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(data))?;
@@ -122,18 +125,54 @@ impl Decoder {
                 }
                 let pixels = &mut self.pixels[..len];
                 webp.read_image(pixels)?;
-                return resize_rgb(&mut self.resizer, w, h, pixels, side);
+                profile::add(timer, |t| &mut t.other);
+                let timer = profile::now();
+                let out = resize_rgb(&mut self.resizer, w, h, pixels, side);
+                profile::add(timer, |t| &mut t.resize);
+                return out;
             }
         }
         let other = image::load_from_memory(data)?.into_rgb8();
-        resize_rgb(
+        profile::add(timer, |t| &mut t.other);
+        let timer = profile::now();
+        let result = resize_rgb(
             &mut self.resizer,
             other.width(),
             other.height(),
             other.as_raw(),
             side,
-        )
+        );
+        profile::add(timer, |t| &mut t.resize);
+        result
     }
+}
+
+fn resize_png(
+    resizer: &mut Resizer,
+    w: u32,
+    h: u32,
+    pixels: &[u8],
+    side: u32,
+    rgb: bool,
+) -> Option<Pixels> {
+    let timer = profile::now();
+    if rgb {
+        let out = resize_rgb(resizer, w, h, pixels, side).ok();
+        profile::add(timer, |t| &mut t.resize);
+        return out;
+    }
+    let src = fast_image_resize::images::ImageRef::new(w, h, pixels, PixelType::U8x4).ok()?;
+    let mut dst = Image::new(side, side, PixelType::U8x4);
+    let opts = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3))
+        .use_alpha(false);
+    resizer.resize(&src, &mut dst, Some(&opts)).ok()?;
+    let mut rgb = Vec::with_capacity((side * side * 3) as usize);
+    for pixel in dst.buffer().chunks_exact(4) {
+        rgb.extend_from_slice(&pixel[..3]);
+    }
+    profile::add(timer, |t| &mut t.resize);
+    Some(Pixels::Host(rgb))
 }
 
 fn resize_rgb(resizer: &mut Resizer, w: u32, h: u32, pixels: &[u8], side: u32) -> Result<Pixels> {
@@ -174,8 +213,10 @@ impl Dino {
             paths.len(),
             |decoder, i, side| {
                 use std::io::Read;
+                let timer = profile::now();
                 decoder.file.clear();
                 std::fs::File::open(paths[i])?.read_to_end(&mut decoder.file)?;
+                profile::add(timer, |t| &mut t.read);
                 let bytes = std::mem::take(&mut decoder.file);
                 let result = decoder.resize(&bytes, side);
                 if bytes.capacity() <= 16 << 20 {
@@ -210,6 +251,9 @@ impl Dino {
             .next()
             .map(|j| j.outputs.clone())
             .unwrap_or_default();
+        let profiling = std::env::var_os("DIFFER_PROFILE").is_some();
+        let wall = Instant::now();
+        let mut batch_time = std::time::Duration::ZERO;
         let result = std::thread::scope(|scope| {
             // The caller owns inference and invokes the progress callback. Closing
             // the receiver before joining the producers also handles early errors.
@@ -224,6 +268,7 @@ impl Dino {
                 let tx = tx.clone();
                 let module = module.clone();
                 jobs.push(scope.spawn(move || {
+                    profile::start(profiling);
                     let mut decoder = Decoder {
                         gpu: slot.take(),
                         module: Some(module),
@@ -234,28 +279,43 @@ impl Dino {
                         if i >= count {
                             break;
                         }
-                        if tx.send((i, read(&mut decoder, i, side as u32))).is_err() {
+                        let res = read(&mut decoder, i, side as u32);
+                        let timer = profile::now();
+                        let sent = tx.send((i, res));
+                        profile::add(timer, |t| &mut t.send);
+                        if sent.is_err() {
                             break;
                         }
                     }
                     *slot = decoder.gpu;
+                    profile::finish()
                 }));
             }
             drop(tx);
             let consumed = (|| -> Result<()> {
                 let mut pending = Vec::with_capacity(batch);
                 let mut packed = Vec::new();
+                let mut submit = |pending: &mut Vec<(usize, Pixels)>,
+                                  emit: &mut dyn FnMut(usize, Result<Vec<f32>>) -> Result<()>|
+                 -> Result<()> {
+                    let timer = profiling.then(Instant::now);
+                    self.run_batch(pending, &mut packed, emit, &outputs)?;
+                    if let Some(t) = timer {
+                        batch_time += t.elapsed();
+                    }
+                    Ok(())
+                };
                 for (i, result) in rx {
                     match result {
                         Ok(pixels) => pending.push((i, pixels)),
                         Err(e) => emit(i, Err(e))?,
                     }
                     if pending.len() == batch {
-                        self.run_batch(&mut pending, &mut packed, &mut emit, &outputs)?;
+                        submit(&mut pending, &mut emit)?;
                     }
                 }
                 if !pending.is_empty() {
-                    self.run_batch(&mut pending, &mut packed, &mut emit, &outputs)?;
+                    submit(&mut pending, &mut emit)?;
                 }
 
                 Ok(())
@@ -263,8 +323,20 @@ impl Dino {
             // The receiver has gone away even on an early callback failure.
             // Join every producer before returning its decoder to the model.
             let mut failed = false;
+            let mut stats = profile::Stats::default();
             for job in jobs {
-                failed |= job.join().is_err();
+                match job.join() {
+                    Ok(t) => stats.merge(t),
+                    Err(_) => failed = true,
+                }
+            }
+            if profiling {
+                stats.report();
+                eprintln!(
+                    "profile scan_ms={} batches_ms={}",
+                    wall.elapsed().as_millis(),
+                    batch_time.as_millis()
+                );
             }
             ensure!(!failed, "image worker panicked");
             consumed

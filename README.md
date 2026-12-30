@@ -24,7 +24,9 @@ The desktop starts maximized with a grayscale theme and a #202020 canvas. During
 
 When the model loads, the Rust CUDA backend creates up to 20 worker nvJPEG states and four shared states for larger jobs, runs the decode and Lanczos3 kernels on a generated frame and retains the states and scratch allocations across scans. This adds model-load time and reserves GPU memory until the model is dropped. Scratch buffers grow on demand. CUDA synchronization blocks waiting threads to leave more CPU time for decoding. Set DIFFER_NO_NVJPEG=1 before starting the app to use CPU image decoding.
 
-For a new database the writer creates the schema concurrently with extraction. Short jobs fill the first graph. The scheduler then distributes size bands across all remaining cache misses, alternating the direction of adjacent bands. This spreads expensive work across the scan even when directory enumeration groups the largest files together. The application restores file order before returning results. Non-interlaced 8-bit RGB and RGBA PNGs use a bounded per-worker buffer, whole-stream Rust inflation with checksum verification, and SIMD row reconstruction when supported. AVX-512 BW/VL CPUs can reconstruct four adjacent Paeth rows together. Unsupported inputs use the standard decoder. File and static WebP RGB buffers are also reused. The default model input is 256 px with a batch size of 24 to shorten the wait for the first result.
+For a new database the writer creates the schema concurrently with extraction. Short jobs fill the first graph. The scheduler then distributes size bands across all remaining cache misses, alternating the direction of adjacent bands. This spreads expensive work across the scan even when directory enumeration groups the largest files together. The application restores file order before returning results. Non-interlaced 8-bit RGB and RGBA PNGs use a bounded per-worker buffer, Rust inflation with checksum verification, and SIMD row reconstruction when supported. AVX-512 BW/VL CPUs can reconstruct four adjacent Paeth rows together. Unsupported inputs use the standard decoder. File and static WebP RGB buffers are also reused. The default model input is 256 px with a batch size of 24 to shorten the wait for the first result.
+
+At 256 px, x86-64 CPUs with AVX-512 VNNI and BW can stream PNG rows into the vertical Lanczos3 pass. This path accepts static 8-bit RGB or RGBA inputs with both dimensions from 257 through 4096 and limits both the file and the decoded pixels to 32 MiB each. It retains the DEFLATE dictionary, recent rows and the reduced intermediate. VBMI and VL enable an additional horizontal RGB pass for widths up to 1280 when all required taps fit in the SIMD window. Other widths and RGBA use the standard horizontal pass. Unsupported CPUs and inputs keep the existing full-frame paths.
 
 Eligible JPEGs use the CUDA Toolkit 13 nvJPEG hybrid backend with two-pass Lanczos3 resizing on the GPU. The GPU path accepts one or three components, dimensions up to 12,288 per axis and at most 192 MiB of decoded RGB. Outputs larger than 8 MiB use the four shared decoder streams to limit peak allocations. On those streams baseline JPEGs use the decoupled GPU hybrid decoder when available. Progressive JPEGs retain the hybrid decoder. The stream pool recycles resized device buffers only after all copies and inference have completed. Other formats and unsupported JPEGs use Rust decoding and resampling. Windows loads nvjpeg64_13.dll from the CUDA_PATH bin/x64 directory when available. Set DIFFER_NO_NVJPEG=1 to force Rust decoding. The decoders can differ in rounding and chroma upsampling. The model and feature-cache format are unchanged.
 
@@ -34,6 +36,17 @@ For a read-only benchmark of an existing folder, run the following from the work
 cargo build --release --locked -p differ --example folder_bench
 target\release\examples\folder_bench.exe D:\photos 4096 3
 ```
+
+Set `DIFFER_PROFILE=1` in the benchmark environment to print aggregate stage timings to stderr. Leave it unset when measuring throughput. Worker times sum elapsed milliseconds across threads and include time waiting for the OS or CUDA. `jpeg_sync` and `slot_wait` are included in `jpeg`. `inflate` includes PNG chunk collection and checksum verification. `scan_ms` in the profile line covers the backend stream, and `batches_ms` covers packing, copies, graph execution and callbacks within it. These operations overlap the workers. Use `total_ips` for end-to-end comparisons.
+
+In a local comparison on the RTX 5080 and Ryzen 7 9800X3D, each build processed 14,095 files per pass with zero skips, zero feature-cache hits and 14,095 verified writes. Eight passes per build ran in alternating two-pass groups with OS caching allowed. The table gives medians at 256 px with batches of 24. Model loading is separate. The first batch starts after enumeration. Throughput depends on the input mix and CPU instruction support.
+
+| Metric | Before streaming PNG | Streaming PNG |
+|---|---:|---:|
+| Whole scan including enumeration and writes | 1,820.8/s | 2,056.2/s |
+| Throughput at the first sample at or above 1,000 rows | 1,754.6/s | 1,943.9/s |
+| First batch on the first scan per process | 19.45 ms | 21.10 ms |
+| First batch on the second scan per process | 12.55 ms | 12.00 ms |
 
 Historical results before whole-folder scheduling and large JPEG support. On an RTX 5080 and Ryzen 7 9800X3D, five alternating headless runs per build processed 2,000 files per pass with zero hits and zero skips. OS caching was allowed. The first batch is scheduled from small files, so its rate does not represent the whole scan.
 

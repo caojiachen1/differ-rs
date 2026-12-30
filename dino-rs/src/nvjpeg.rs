@@ -233,6 +233,7 @@ impl Jpeg {
             if let Some(pool) = &self.large {
                 let i = pool.next.fetch_add(1, Ordering::Relaxed) % pool.slots.len();
                 // Prefer a free slot. Only block once all slots are busy.
+                let timer = profile::now();
                 let mut slot = (0..pool.slots.len())
                     .find_map(|offset| {
                         pool.slots[(i + offset) % pool.slots.len()]
@@ -242,6 +243,7 @@ impl Jpeg {
                     })
                     .or_else(|| pool.slots[i].lock().ok())
                     .context("large JPEG worker failed")?;
+                profile::add(timer, |t| &mut t.slot);
                 let shared = slot.as_mut().context("large JPEG decoder unavailable")?;
                 let result = shared.decode(module, side, buf, width, height);
                 if result.is_err() && shared.decoupled.is_some() {
@@ -334,7 +336,9 @@ impl Jpeg {
             Ok(())
         })();
         // No cross-stream access until the producer has finished writing.
+        let timer = profile::now();
         stream.synchronize()?;
+        profile::add(timer, |t| &mut t.jpeg_sync);
         launch?;
         Ok(rgb)
     }
