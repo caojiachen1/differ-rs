@@ -432,13 +432,7 @@ impl Differ {
                     })
                     .when(
                         self.busy == Some(Busy::Extract) || self.scanning && !self.shown.is_empty(),
-                        |d| {
-                            d.child(
-                                layer()
-                                    .bg(rgba(0x20202099))
-                                    .child(badge(self.progress_text())),
-                            )
-                        },
+                        |d| d.child(layer().bg(rgba(0x20202099)).child(self.progress_badge())),
                     ),
             )
     }
@@ -694,23 +688,61 @@ impl Differ {
                         )
                     })
                     .when(self.delayed, |d| {
-                        d.child(
-                            layer()
-                                .bg(rgba(0x202020cc))
-                                .child(badge(self.progress_text())),
-                        )
+                        d.child(layer().bg(rgba(0x202020cc)).child(self.progress_badge()))
                     }),
             )
     }
 
+    // On high refresh rate displays, coalesce updates until the next
+    // render slot. No timer or repaint loop when the worker stops.
+    fn next_progress_frame(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.progress.is_some()
+            && self
+                .progress_frame
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(15))
+        {
+            cx.on_next_frame(w, Self::next_progress_frame);
+            return;
+        }
+        self.progress_frame = None;
+        if self.progress.is_some() {
+            cx.notify();
+        }
+    }
+
+    fn progress_badge(&self) -> Div {
+        let Some(p) = &self.progress else {
+            return badge(self.status.clone());
+        };
+        let ratio = p.shown as f32 / p.info.total.max(1) as f32;
+        col()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .bg(rgba(0x111111ee))
+            .text_size(px(12.))
+            .text_color(rgb(INK))
+            .child(self.progress_text())
+            .child(
+                div().w_full().h(px(3.)).rounded_full().bg(rgb(LINE)).child(
+                    div()
+                        .h_full()
+                        .w(relative(ratio.clamp(0., 1.)))
+                        .rounded_full()
+                        .bg(rgb(ACCENT)),
+                ),
+            )
+    }
+
     fn progress_text(&self) -> String {
-        if let Some(p) = &self.progress {
+        if let Some(live) = &self.progress {
+            let p = &live.info;
             if p.cache_misses == 0 {
                 return format!("正在检查缓存    命中 {} / {}", p.cache_hits, p.total);
             }
             format!(
                 "提取特征    {} / {}    近期 {:.0} 张/秒    缓存命中 {}",
-                p.processed, p.total, p.images_per_second, p.cache_hits
+                live.shown, p.total, p.images_per_second, p.cache_hits
             )
         } else {
             self.status.clone()
@@ -1154,6 +1186,16 @@ impl Differ {
 
 impl Render for Differ {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(p) = &mut self.progress {
+            let now = Instant::now();
+            if p.advance(now) && self.progress_frame.is_none() {
+                self.progress_frame = Some(now);
+                cx.on_next_frame(w, Self::next_progress_frame);
+            }
+            if let Some(probe) = &mut self.probe {
+                probe.progress_frame(now, p.shown);
+            }
+        }
         let width = f32::from(w.viewport_size().width);
         let inspector = (width * 0.31).clamp(358., 510.);
 

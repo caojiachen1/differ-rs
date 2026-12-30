@@ -218,12 +218,8 @@ pub fn start() -> (mpsc::Sender<Request>, async_channel::Receiver<Event>) {
                 continue;
             }
             let start = Instant::now();
-            let mut last = None::<Instant>;
             let result = engine.run(&req, |progress| {
-                if last.is_none_or(|t| t.elapsed() >= Duration::from_millis(50)) {
-                    last = Some(Instant::now());
-                    let _ = out.try_send(Event::Progress(progress));
-                }
+                let _ = out.try_send(Event::Progress(progress));
             });
             let elapsed = start.elapsed();
             let stats = if req.folder.is_empty() || matches!(result, Ok(Output::Results(_, true))) {

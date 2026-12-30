@@ -364,13 +364,15 @@ fn extract_misses_with_backend(
     let paths: Vec<_> = order.iter().map(|&i| misses[i].path.as_str()).collect();
     let mut rows = Vec::new();
     let mut writes = Vec::new();
-    let mut last_event = Instant::now();
+    let group = batch_size.unwrap_or(1).max(1);
+    let mut last_event = None::<Instant>;
     let streaming = backend.stream_files(&paths, &mut |slot, result| {
         let index = order[slot];
         if rows.is_empty() {
             rows.resize_with(misses.len(), || None);
         }
         processed += 1;
+        let result_ok = result.is_ok();
         match result {
             Ok(features) => {
                 let mut v = apply_feature_mode(features, model_config.hidden_size);
@@ -384,14 +386,20 @@ fn extract_misses_with_backend(
             }
             Err(e) => log::warn!("Skipping unreadable input at index {}: {}", index, e),
         }
-        // Sample complete groups, not the first row of a freshly returned batch.
-        let group = batch_size.unwrap_or(1).max(1);
-        if (cache_misses.is_multiple_of(group)
-            && (cache_misses == group || last_event.elapsed().as_millis() >= 100))
-            || processed == total
-        {
-            let (ips, elapsed) = tracker.update(cache_misses);
-            last_event = Instant::now();
+        // Publish counters every ~32 ms at group boundaries, preserving
+        // first, last and speed samples even on a very fast device.
+        let done = processed == total;
+        if done || (result_ok && cache_misses.is_multiple_of(group)) {
+            let sample_rate = done || last_event.is_none() || tracker.last.elapsed().as_millis() >= 100;
+            if !sample_rate && last_event.is_some_and(|t| t.elapsed().as_millis() < 32) {
+                return;
+            }
+            let (ips, elapsed) = if sample_rate {
+                tracker.update(cache_misses)
+            } else {
+                (tracker.rate, tracker.start.elapsed().as_secs_f64())
+            };
+            last_event = Some(Instant::now());
             on_progress(ProgressInfo {
                 total, processed, cache_hits, cache_misses,
                 images_per_second: ips, elapsed_secs: elapsed,

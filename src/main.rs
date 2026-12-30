@@ -3,6 +3,7 @@ mod engine;
 mod input;
 mod photos;
 mod probe;
+mod progress;
 mod ui;
 
 use cache_service::Precision;
@@ -78,7 +79,8 @@ struct Differ {
     busy: Option<Busy>,
     delayed: bool,
     sequence: u64,
-    progress: Option<ProgressInfo>,
+    progress: Option<progress::LiveProgress>,
+    progress_frame: Option<Instant>,
     stats: Option<CacheStats>,
     status: String,
     error: bool,
@@ -176,6 +178,7 @@ impl Differ {
             delayed: false,
             sequence: 0,
             progress: None,
+            progress_frame: None,
             stats: None,
             status: String::new(),
             error: false,
@@ -341,7 +344,20 @@ impl Differ {
     fn event(&mut self, event: engine::Event, cx: &mut Context<Self>) {
         match event {
             engine::Event::Progress(info) => {
-                self.progress = Some(info);
+                self.progress = Some(progress::LiveProgress::next(
+                    self.progress.as_ref(),
+                    info,
+                    Instant::now(),
+                ));
+                if let Some(probe) = &mut self.probe
+                    && self.busy == Some(Busy::Extract)
+                {
+                    probe.progress_samples += 1;
+                }
+                // The queued frame will pick up the latest count.
+                if self.progress_frame.is_some() {
+                    return;
+                }
             }
             engine::Event::Finished(result, elapsed, stats) => {
                 let busy = self.busy.take();

@@ -9,6 +9,8 @@ pub struct Probe {
     target: String,
     decoded: usize,
     pub hot: Vec<f64>,
+    pub progress_samples: usize,
+    progress_counts: Vec<(Instant, usize)>,
 }
 impl Probe {
     pub fn new(started: Instant) -> Option<Self> {
@@ -26,7 +28,20 @@ impl Probe {
             target,
             decoded: 0,
             hot: vec![],
+            progress_samples: 0,
+            progress_counts: Vec::new(),
         })
+    }
+    pub fn progress_frame(&mut self, now: Instant, shown: usize) {
+        if self.stage == 3
+            && shown > 0
+            && self
+                .progress_counts
+                .last()
+                .is_none_or(|&(_, old)| old != shown)
+        {
+            self.progress_counts.push((now, shown));
+        }
     }
     pub fn record(&self, message: String) {
         println!(
@@ -75,6 +90,20 @@ impl Differ {
                 }
             }
             3 if !self.blocked() => {
+                if p.hot.is_empty() {
+                    let mut gaps = p
+                        .progress_counts
+                        .windows(2)
+                        .map(|pair| (pair[1].0 - pair[0].0).as_secs_f64() * 1000.)
+                        .collect::<Vec<_>>();
+                    gaps.sort_by(f64::total_cmp);
+                    let p95 = gaps.get(gaps.len() * 95 / 100).copied().unwrap_or_default();
+                    p.record(format!(
+                        "progress_samples={} progress_frames={} p95_gap_ms={p95:.2}",
+                        p.progress_samples,
+                        p.progress_counts.len()
+                    ));
+                }
                 self.select(Position(Panel::Library, p.hot.len()), true, cx);
                 if p.hot.len() >= 19 {
                     p.stage = 4;
