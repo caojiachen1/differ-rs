@@ -1,6 +1,7 @@
-//! One native messaging connection owns one warm model. No listener, no web API.
+//! Only explicit deep queries load CUDA. No listener, no web API.
 mod folders;
 mod library;
+mod quick;
 mod verify;
 
 use anyhow::{Result, ensure};
@@ -37,8 +38,21 @@ enum Request {
     },
     Status,
     Refresh,
+    Step {
+        #[serde(default)]
+        idle: bool,
+    },
+    Probe {
+        size: u64,
+        digest: String,
+        pid: Option<String>,
+        #[serde(default)]
+        deep: bool,
+    },
     Query {
         data: String,
+        #[serde(default)]
+        deep: bool,
         pid: Option<String>,
     },
     Saved {
@@ -54,6 +68,7 @@ enum Request {
 struct Host {
     libraries: Vec<Library>,
     model: Option<Box<dyn InferenceBackend>>,
+    print: Option<([u8; 32], Option<verify::Print>)>,
     recent: Option<([u8; 32], Vec<f32>)>,
 }
 
@@ -63,6 +78,7 @@ impl Host {
             libraries: cfg.active(),
             model: None,
             recent: None,
+            print: None,
         }
     }
 
@@ -73,21 +89,35 @@ impl Host {
                 "folders":self.libraries.iter().map(|l|l.kind).collect::<Vec<_>>()}),
             );
         }
-        if self.model.is_none() {
-            let path = model::resolve_model_path("rust-cuda", None).map_err(anyhow::Error::msg)?;
-            self.model =
-                Some(model::create_backend("rust-cuda", &path).map_err(anyhow::Error::msg)?);
-        }
-        let model = self.model.as_deref().unwrap();
         match req {
             Request::Status | Request::Folders | Request::Pick | Request::Configure { .. } => {
                 unreachable!()
             }
-            Request::Refresh => {
-                for lib in &mut self.libraries {
-                    lib.refresh(model, true)?;
+            Request::Refresh | Request::Step { .. } => {
+                let idle = matches!(req, Request::Step { idle: true });
+                if matches!(req, Request::Refresh) {
+                    for lib in &mut self.libraries {
+                        lib.scan(true)?;
+                    }
                 }
-                Ok(json!({"status":"ready"}))
+                if let Some(lib) = self.libraries.iter_mut().find(|l| l.quick.remaining() > 0) {
+                    lib.quick.step(
+                        lib.root.to_str().unwrap(),
+                        std::time::Duration::from_millis(if idle { 0 } else { 45 }),
+                    )?;
+                }
+                let remaining: usize = self.libraries.iter().map(|l| l.quick.remaining()).sum();
+                let failed: usize = self.libraries.iter().map(|l| l.quick.failed).sum();
+                Ok(json!({"status":"ready","remaining":remaining,"failed":failed}))
+            }
+            Request::Probe {
+                size,
+                digest,
+                pid,
+                deep,
+            } => {
+                ensure!((1..=MAX_IMAGE as u64).contains(&size) && digest.len() == 64);
+                self.lookup(size, &digest, verified_pid(pid.as_deref()), deep, None)
             }
             Request::Saved {
                 folder,
@@ -101,47 +131,131 @@ impl Host {
                     return Ok(json!({"status":"unmapped"}));
                 };
                 let path = lib.saved_path(&subfolder, &name)?;
-                let bytes = verify::read(&path)?;
+                let path = path.to_str().unwrap();
+                let identity = || {
+                    differ::services::cache_service::file_identity(path).map_err(anyhow::Error::msg)
+                };
+                let before = identity()?;
+                let bytes = verify::read(std::path::Path::new(path))?;
                 let hash = Sha256::digest(&bytes);
-                ensure!(format!("{hash:x}") == digest);
-                let vector = features(model, &mut self.recent, hash.into(), &bytes)?;
-                lib.insert(path, vector, verified_pid(pid.as_deref()))?;
+                ensure!(format!("{hash:x}") == digest && before == identity()?);
+                let hash: [u8; 32] = hash.into();
+                let vector = self
+                    .recent
+                    .as_ref()
+                    .filter(|(h, _)| *h == hash)
+                    .map(|(_, v)| v.as_slice());
+                let sig = fingerprint(&mut self.print, hash, &bytes).map(verify::Print::signature);
+                lib.quick.insert(
+                    lib.root.to_str().unwrap(),
+                    path,
+                    before,
+                    verified_pid(pid.as_deref()),
+                    sig,
+                    vector,
+                )?;
+                lib.update_model(path, vector);
                 Ok(json!({"status":"indexed"}))
             }
-            Request::Query { data, pid } => {
+            Request::Query { data, pid, deep } => {
                 let bytes = STANDARD.decode(data)?;
                 ensure!(!bytes.is_empty() && bytes.len() <= MAX_IMAGE);
-                let hash = Sha256::digest(&bytes).into();
-                let mut incomplete = false;
-                let mut best = 0.0f32;
-                for lib in &mut self.libraries {
-                    if lib.refresh(model, false).is_err() {
-                        incomplete = true;
-                        continue;
-                    }
-                    incomplete |= lib.incomplete;
-                    if lib.exact(&bytes) {
-                        return Ok(json!({"status":"duplicate","reason":"bytes","score":1}));
-                    }
-                    let vector = features(model, &mut self.recent, hash, &bytes)?;
-                    let (confirmed, score) =
-                        lib.match_image(&bytes, &vector, verified_pid(pid.as_deref()))?;
-                    best = best.max(score);
-                    if confirmed {
-                        return Ok(json!({"status":"duplicate","reason":"visual","score":score}));
-                    }
-                }
-                let status = if best >= 0.90 {
-                    "similar"
-                } else if incomplete {
-                    "unavailable"
-                } else {
-                    "missing"
-                };
-                Ok(json!({"status":status,"score":best}))
+                let digest = format!("{:x}", Sha256::digest(&bytes));
+                self.lookup(
+                    bytes.len() as u64,
+                    &digest,
+                    verified_pid(pid.as_deref()),
+                    deep,
+                    Some(&bytes),
+                )
             }
         }
     }
+
+    fn lookup(
+        &mut self,
+        size: u64,
+        digest: &str,
+        pid: Option<&str>,
+        deep: bool,
+        bytes: Option<&[u8]>,
+    ) -> Result<Value> {
+        let mut incomplete = self.libraries.is_empty();
+        let mut pending = 0;
+        let mut visual = false;
+        for lib in &mut self.libraries {
+            if lib.scan(false).is_err() {
+                incomplete = true;
+                continue;
+            }
+            if lib.quick.exact(size, digest) {
+                return Ok(json!({"status":"duplicate","reason":"bytes","score":1}));
+            }
+            pending += lib.quick.remaining() + lib.quick.failed;
+            visual |= lib.quick.has_candidates(pid);
+        }
+        if (deep || visual) && bytes.is_none() {
+            return Ok(json!({"status":"needImage"}));
+        }
+        if !deep {
+            if visual {
+                let data = bytes.unwrap();
+                if let Some(q) = fingerprint(&mut self.print, Sha256::digest(data).into(), data)
+                    && self.libraries.iter().any(|lib| lib.quick.visual(q, pid))
+                {
+                    return Ok(json!({"status":"duplicate","reason":"visual"}));
+                }
+            }
+            let status = if incomplete {
+                "unavailable"
+            } else if pending > 0 {
+                "partial"
+            } else {
+                "missing"
+            };
+            return Ok(json!({"status":status,"remaining":pending}));
+        }
+        let bytes = bytes.unwrap();
+        if self.model.is_none() {
+            let path = model::resolve_model_path("rust-cuda", None).map_err(anyhow::Error::msg)?;
+            self.model =
+                Some(model::create_backend("rust-cuda", &path).map_err(anyhow::Error::msg)?);
+        }
+        let model = self.model.as_deref().unwrap();
+        let vector = features(model, &mut self.recent, Sha256::digest(bytes).into(), bytes)?;
+        let mut best = 0.0f32;
+        for lib in &mut self.libraries {
+            if lib.refresh(model).is_err() {
+                incomplete = true;
+                continue;
+            }
+            incomplete |= lib.incomplete;
+            let (confirmed, score) = lib.match_image(bytes, &vector, pid)?;
+            best = best.max(score);
+            if confirmed {
+                return Ok(json!({"status":"duplicate","reason":"visual","score":score}));
+            }
+        }
+        let status = if best >= 0.90 {
+            "similar"
+        } else if incomplete {
+            "unavailable"
+        } else {
+            "missing"
+        };
+        Ok(json!({"status":status,"score":best}))
+    }
+}
+
+fn fingerprint<'a>(
+    cache: &'a mut Option<([u8; 32], Option<verify::Print>)>,
+    hash: [u8; 32],
+    bytes: &[u8],
+) -> Option<&'a verify::Print> {
+    if cache.as_ref().is_none_or(|(h, _)| *h != hash) {
+        *cache = Some((hash, verify::Print::new(bytes)));
+    }
+    cache.as_ref()?.1.as_ref()
 }
 
 fn verified_pid(pid: Option<&str>) -> Option<&str> {

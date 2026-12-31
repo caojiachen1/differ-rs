@@ -1,8 +1,6 @@
 use super::{InferenceBackend, Result, ensure, sim, verify};
 use differ::{
-    dinov3::postprocessing::cosine_similarity,
-    services::{cache_service as cache, image_service},
-    state::FolderSnapshot,
+    dinov3::postprocessing::cosine_similarity, services::image_service, state::FolderSnapshot,
 };
 use std::{
     collections::HashMap,
@@ -12,11 +10,10 @@ use std::{
 
 pub struct Library {
     pub kind: &'static str,
-    root: PathBuf,
+    pub root: PathBuf,
     base: Option<FolderSnapshot>,
-    by_size: HashMap<u64, Vec<String>>,
+    pub quick: super::quick::Index,
     delta: HashMap<String, Vec<f32>>,
-    pids: HashMap<String, String>,
     checked: Option<Instant>,
     pub incomplete: bool,
 }
@@ -27,9 +24,8 @@ impl Library {
             kind,
             root,
             base: None,
-            by_size: Default::default(),
+            quick: Default::default(),
             delta: Default::default(),
-            pids: Default::default(),
             checked: None,
             incomplete: false,
         }
@@ -60,22 +56,12 @@ impl Library {
         Ok(path)
     }
 
-    pub fn refresh(&mut self, model: &dyn InferenceBackend, force: bool) -> Result<()> {
-        if !force
-            && self.checked.is_some_and(|t| t.elapsed().as_secs() < 120)
-            && self.delta.len() < 256
-        {
+    pub fn refresh(&mut self, model: &dyn InferenceBackend) -> Result<()> {
+        if self.checked.is_some_and(|t| t.elapsed().as_secs() < 120) && self.delta.len() < 256 {
             return Ok(());
         }
         let entries =
             image_service::scan_folder(self.folder(), true).map_err(anyhow::Error::msg)?;
-        let mut sizes = HashMap::<u64, Vec<String>>::new();
-        for entry in &entries {
-            sizes
-                .entry(entry.file_size)
-                .or_default()
-                .push(entry.path.clone());
-        }
         let n = entries.len();
         let (items, _, _) =
             sim::extract_entries_with_progress(model, self.folder(), entries, |_| {})
@@ -87,67 +73,31 @@ impl Library {
             items,
         );
         sim::prepare_search(&mut snapshot, model);
-        let db = cache::open_cache(self.folder()).map_err(anyhow::Error::msg)?;
-        let mut pids = HashMap::new();
-        if db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='ComfySources')",
-            [],
-            |r| r.get::<_, bool>(0),
-        )? {
-            let mut stmt = db.prepare("SELECT path,pid,size,mtime FROM ComfySources")?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let path: String = row.get(0)?;
-                if cache::file_identity(&path).ok() == Some((row.get(2)?, row.get(3)?)) {
-                    pids.insert(path, row.get(1)?);
-                }
-            }
-        }
-        self.by_size = sizes;
         self.incomplete = count != n;
         self.base = Some(snapshot);
         self.delta.clear();
-        self.pids = pids;
+
         self.checked = Some(Instant::now());
         Ok(())
     }
 
-    // The immutable GPU matrix stays warm. Shadow overwritten rows until the
-    // next refresh, and score the small tail directly on the CPU.
-    pub fn insert(&mut self, path: PathBuf, vector: Vec<f32>, pid: Option<&str>) -> Result<()> {
-        let path = path.to_str().unwrap();
-        let (size, mtime) = cache::file_identity(path).map_err(anyhow::Error::msg)?;
-        let db = cache::open_cache(self.folder()).map_err(anyhow::Error::msg)?;
-        cache::store_features(&db, path, &vector).map_err(anyhow::Error::msg)?;
-        let paths = self.by_size.entry(size as u64).or_default();
-        if !paths.iter().any(|p| p == path) {
-            paths.push(path.to_owned());
-        }
-        self.delta.insert(path.to_owned(), vector);
-        self.pids.remove(path);
-        if let Some(pid) = pid {
-            db.execute_batch("CREATE TABLE IF NOT EXISTS ComfySources(path TEXT PRIMARY KEY,pid TEXT,size INTEGER,mtime INTEGER) WITHOUT ROWID")?;
-            db.execute(
-                "INSERT OR REPLACE INTO ComfySources VALUES(?1,?2,?3,?4)",
-                (path, pid, size, mtime),
-            )?;
-            self.pids.insert(path.to_owned(), pid.to_owned());
-        } else if db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='ComfySources')",
-            [],
-            |r| r.get::<_, bool>(0),
-        )? {
-            db.execute("DELETE FROM ComfySources WHERE path=?1", [path])?;
+    pub fn scan(&mut self, force: bool) -> Result<()> {
+        self.quick.scan(self.root.to_str().unwrap(), force)?;
+        if force {
+            self.checked = None;
         }
         Ok(())
     }
 
-    pub fn exact(&self, bytes: &[u8]) -> bool {
-        self.by_size
-            .get(&(bytes.len() as u64))
-            .into_iter()
-            .flatten()
-            .any(|path| verify::read(Path::new(path)).is_ok_and(|data| data == bytes))
+    pub fn update_model(&mut self, path: &str, vector: Option<&[f32]>) {
+        if self.base.is_none() {
+            return;
+        }
+        if let Some(v) = vector {
+            self.delta.insert(path.to_owned(), v.to_vec());
+        } else {
+            self.checked = None;
+        }
     }
 
     pub fn match_image(&self, bytes: &[u8], v: &[f32], pid: Option<&str>) -> Result<(bool, f32)> {
@@ -169,7 +119,7 @@ impl Library {
         let mut best = 0.0f32;
         let mut query = None;
         for (path, score) in candidates.into_iter().take(8) {
-            let same_pid = pid.is_some_and(|p| self.pids.get(path).is_some_and(|id| id == p));
+            let same_pid = self.quick.same_pid(path, pid);
             if !Path::new(path).is_file() {
                 continue;
             }

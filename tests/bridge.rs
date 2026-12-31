@@ -42,8 +42,17 @@ fn fixture(n: u32) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "requires local CUDA and DINOv3 weights"]
 fn native_round_trip() {
+    round_trip(false);
+}
+
+#[test]
+#[ignore = "requires local CUDA and DINOv3 weights"]
+fn deep_round_trip() {
+    round_trip(true);
+}
+
+fn round_trip(deep: bool) {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path();
     let root = base.join("output");
@@ -68,10 +77,10 @@ fn native_round_trip() {
     };
     let mut child = start();
     let bytes = fixture(384);
-    let query =
-        |bytes: &[u8]| json!({"op":"query","data":STANDARD.encode(bytes),"pid":"abcdefghijklmnop"});
+    let query = |bytes: &[u8]| json!({"op":"query","deep":deep,"data":STANDARD.encode(bytes),"pid":"abcdefghijklmnop"});
     assert_eq!(send(&mut child, json!({"op":"status"}))["libraries"], 2);
     assert_eq!(send(&mut child, query(&bytes))["status"], "missing");
+    assert_eq!(send(&mut child, json!({"op":"status"}))["warm"], deep);
     let path = root.join("nested/sample.png");
     fs::write(&path, &bytes).unwrap();
     let mut saved = json!({"op":"saved","name":"sample.png","folder":"output","subfolder":"nested","digest":"wrong","pid":"abcdefghijklmnop"});
@@ -86,8 +95,12 @@ fn native_round_trip() {
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
     let mut child = start();
+    let probe = json!({"op":"probe","deep":deep,"digest":format!("{:x}",Sha256::digest(&bytes)),"size":bytes.len()});
+    assert_eq!(send(&mut child, probe)["reason"], "bytes");
     assert_eq!(send(&mut child, query(&bytes))["status"], "duplicate");
+    assert_eq!(send(&mut child, json!({"op":"status"}))["warm"], false);
     assert_eq!(send(&mut child, query(&fixture(256)))["reason"], "visual");
+    assert_eq!(send(&mut child, json!({"op":"status"}))["warm"], deep);
     let extra = base.join("extra");
     fs::create_dir(&extra).unwrap();
     let mut settings = start();
@@ -116,6 +129,24 @@ fn native_round_trip() {
     drop(settings.stdin.take());
     assert!(settings.wait().unwrap().success());
     fs::remove_file(path).unwrap();
+    if !deep {
+        let external = root.join("new.png");
+        fs::write(&external, fixture(512)).unwrap();
+        let mut r = send(&mut child, json!({"op":"refresh"}));
+        while r["remaining"].as_u64().unwrap() > 0 {
+            r = send(&mut child, json!({"op":"step"}));
+        }
+        assert_eq!(r["failed"], 0);
+        assert_eq!(
+            send(
+                &mut child,
+                json!({"op":"query","data":STANDARD.encode(&bytes)})
+            )["reason"],
+            "visual"
+        );
+        assert_eq!(send(&mut child, json!({"op":"status"}))["warm"], false);
+        fs::remove_file(external).unwrap();
+    }
     assert_eq!(send(&mut child, query(&bytes))["status"], "missing");
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
